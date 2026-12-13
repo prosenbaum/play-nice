@@ -23,7 +23,7 @@ function git(cwd, ...args) {
 function guard(cwd, mode, input, { pid, agent } = {}) {
   const args = [GUARD, mode];
   if (agent) args.push('--agent', agent);
-  const env = { ...process.env, AGENT_GUARD_OFFLINE: '1' };
+  const env = { ...process.env, AGENT_GUARD_OFFLINE: '1', TMP: root };
   if (pid) env.AGENT_GUARD_PID = String(pid);
   const r = spawnSync('node', args, { cwd, input: input ? JSON.stringify(input) : '', encoding: 'utf8', env });
   return { code: r.status, out: r.stdout + r.stderr };
@@ -74,6 +74,39 @@ test('default branch: edits and commits are blocked, branch switches are blocked
   assert.equal(guard(main, 'pre-tool', bash('M', main, 'git commit -m x'), { pid: procA.pid }).code, 2);
   assert.equal(guard(main, 'pre-tool', bash('M', main, 'git checkout -b feat'), { pid: procA.pid }).code, 2);
   guard(main, 'release');
+});
+
+test('main exceptions are separate and only allow clean updates and ignored targets', () => {
+  const pull = cmd => guard(main, 'pre-tool', bash('M', main, cmd)).code;
+  fs.appendFileSync(path.join(main, '.git', 'info', 'exclude'), '\n.env\ndata/\n');
+  assert.equal(pull('git pull --ff-only'), 2);
+  assert.equal(guard(main, 'pre-tool', edit('M', main, '.env')).code, 2);
+  git(main, 'config', 'playnice.allowFastForward', 'true');
+  git(main, 'config', 'playnice.allowIgnored', 'true');
+  assert.equal(pull('git pull --ff-only'), 0);
+  assert.equal(pull('git pull --ff-only && git add a.txt'), 2);
+  assert.equal(pull('git pull'), 2);
+  for (const name of ['.env', 'data/x.json']) assert.equal(guard(main, 'pre-tool', edit('M', main, name)).code, 0);
+  const command = '*** Begin Patch\n*** Update File: .env\n*** Update File: a.txt\n*** End Patch';
+  assert.equal(guard(main, 'pre-tool', { ...sess('M', main), tool_name: 'apply_patch', tool_input: { command } }).code, 2);
+  fs.writeFileSync(path.join(main, 'dirty.txt'), 'pending');
+  assert.equal(pull('git pull --ff-only'), 2);
+  git(main, 'config', 'playnice.allowFastForward', 'false');
+  git(main, 'config', 'playnice.allowIgnored', 'false');
+});
+
+test('standalone feature branch option ends when a linked worktree exists', () => {
+  const clone = path.join(root, 'solo');
+  git(root, 'clone', '-q', main, clone);
+  git(clone, 'config', 'playnice.allowStandalone', 'true');
+  assert.equal(guard(clone, 'pre-commit').code, 1);
+  git(clone, 'switch', '-qc', 'feature');
+  assert.equal(guard(clone, 'pre-commit').code, 0);
+  assert.equal(guard(clone, 'pre-tool', edit('solo', clone, 'a.txt'), { agent: 'codex' }).code, 0);
+  guard(clone, 'session-end', sess('solo', clone), { agent: 'codex' });
+  assert.equal(fs.existsSync(path.join(clone, '.git', 'agent-guard-claim.json')), false);
+  git(clone, 'worktree', 'add', '-q', '-b', 'task', path.join(root, 'linked'));
+  assert.equal(guard(clone, 'pre-commit').code, 1);
 });
 
 test('git pre-commit hook refuses a commit on the default branch', () => {
@@ -212,9 +245,14 @@ test('simultaneous claims grant exactly one writer', async () => {
   const results = await Promise.all(['A1','B1','C1','D1'].map(attempt));
   assert.deepEqual(results.sort(), [0, 2, 2, 2]);
   const claim = JSON.parse(fs.readFileSync(claimFile('wa')));
-  claim.last_seen = 0;
+  const parallel = await Promise.all(Array.from({ length: 12 }, () => attempt(claim.session_id)));
+  assert.deepEqual(parallel, Array(12).fill(0));
+  claim.last_seen = Date.now() - 2 * 60 * 60 * 1000;
   fs.writeFileSync(claimFile('wa'), JSON.stringify(claim));
   assert.equal(guard(wa, 'pre-tool', edit('late', wa, 'b.txt')).code, 2);
+  claim.last_seen = Date.now() - 30 * 86400000;
+  fs.writeFileSync(claimFile('wa'), JSON.stringify(claim));
+  assert.equal(guard(wa, 'pre-tool', edit('late', wa, 'b.txt'), { agent: 'codex' }).code, 0);
   guard(wa, 'release');
 });
 
@@ -235,6 +273,24 @@ test('main checkout stays read-only on a task branch, including shell writes', (
     assert.equal(guard(wa, 'pre-tool', bash('S', wa, cmd)).code, 2, cmd);
   }
   git(main, 'switch', '-q', 'main');
+});
+
+test('owner hooks and release recover abandoned locks', () => {
+  const lock = claimFile('wa') + '.lock';
+  for (const mode of ['pre-tool', 'stop', 'session-end', 'release']) {
+    fs.mkdirSync(lock);
+    if (mode !== 'release') fs.writeFileSync(path.join(lock, '2147483647-Abc123'), '');
+    const result = guard(wa, mode, edit('z', wa, 'a.txt'), { agent: 'codex' });
+    assert.equal(result.code, 0, result.out);
+    assert.equal(fs.existsSync(lock), false);
+  }
+});
+
+test('quoted arrows and external redirection are reads in main', () => {
+  for (const command of ['git log --format="%h -> %s" -3', 'node -e "console.log([1].map(x => x))"',
+    'grep -c "a>b" a.txt', 'git status > "$TMP/s.txt"', 'ls x 2>/dev/null']) {
+    assert.equal(guard(main, 'pre-tool', bash('S', main, command)).code, 0, command);
+  }
 });
 
 test('malformed claim cannot be silently overwritten', () => {
@@ -282,6 +338,13 @@ test('shell target checks allow reads and protect occupied worktrees', () => {
   }
   for (const command of ['echo test >> ../wa/a.txt', 'Copy-Item b.txt ../wa/b.txt', 'Set-Content -Path "../wa/b.txt" -Value x']) {
     assert.equal(guard(wb, 'pre-tool', bash('B', wb, command), { agent: 'codex' }).code, 2, command);
+  }
+  for (const command of ['git -c core.x=1 reset --hard', 'git --no-pager checkout .',
+    'bash -c "echo x > a.txt"', 'tee a.txt', 'echo x >> a.txt']) {
+    assert.equal(guard(wa, 'pre-tool', bash('B', wa, command)).code, 2, command);
+  }
+  for (const command of ['W=../wa; cd "$W" && echo x > a.txt', '(cd ../wa && rm a.txt)']) {
+    assert.equal(guard(wb, 'pre-tool', bash('B', wb, command)).code, 2, command);
   }
   guard(wa, 'release');
   guard(wb, 'release');

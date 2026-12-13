@@ -1,7 +1,6 @@
 ---
 name: "play-nice"
 description: "Sets up a git repo (GitHub first, other hosts too) so several AI agents of any type or provider (Claude, Gemini, Codex and others) can work in it at the same time without colliding, and so any agent can pick up where the last one left off. Installs shared working rules in AGENTS.md, a folder and branch per agent, hooks that enforce the rules, and a docs/ record of decisions and context. Use when someone wants a repo made safe for multiple or parallel agents, reports agents overwriting each other or opening conflicting pull requests, wants agent rules kept current across tools, or wants a project's context backed up into its repo. For a project kept in SharePoint or OneDrive it only points agents at Microsoft's own versioning and check-out."
-version: "1.5.0"
 ---
 
 # Play nice
@@ -11,11 +10,8 @@ version: "1.5.0"
 The one source of this skill is https://github.com/prosenbaum/play-nice. Copies on any computer can fall behind, so check on every use, before anything else:
 
 1. Respect network permission rules. When offline skip the lookup and report that the version was not checked. Otherwise read the latest version: `https://raw.githubusercontent.com/prosenbaum/play-nice/main/VERSION` (or `gh api repos/prosenbaum/play-nice/contents/VERSION --jq .content`, which is base64).
-2. Compare it with the `version:` line at the top of this file.
-3. If GitHub is newer, follow the owner's update process. Never edit a shared checkout or overwrite local changes. For a user-managed install with permission, update and read this file again:
-   - This skill's folder is inside a git clone of the repo: `git -C <that clone> pull --ff-only`.
-   - It came from the Claude Code plugin: ask the user to run `/plugin marketplace update play-nice`, then start again.
-   - Neither: download the repo's `skills/play-nice/` folder over this one.
+2. Compare with the local plugin's root `VERSION` or its manifest. If neither is present, report that the installed version is unknown.
+3. If a newer release is available, explain what will change and ask for approval before replacing any files. Follow the owner's installation process. Never edit a shared checkout, overwrite local changes or download code over a live install. Review hook changes before trusting them. After an approved update, read the skill again.
 4. If GitHub can't be reached, say so in one line and carry on with this copy.
 
 Goal: any agent, from any tool, can walk into the project's repo and work safely alongside the others, starting from where the last one left off. Two things make that true, and this skill installs and maintains both in one PR:
@@ -56,7 +52,7 @@ Then, for a git repo, pick the mode:
 - A source in section 1 can't be read from this session (another tool's memory, a chat history, a shared drive): gather from what the repo and the user can provide, and list in docs/README.md what could not be read.
 - No `gh`, or a git host other than GitHub: use that host's tool or connector, or give the user the branch name and ask them to open the pull request.
 - No shell or file tools: say the skill can't run here and ask the user to open it in a coding session with shell access.
-- Without Node 18+ do not install executable hooks. Install written guidance, report missing protection and arrange a follow-up. Once installed the commit hook rejects commits if Node is missing. Git 2.38+ is needed for conflict checks.
+- Without Node 18+ do not install executable hooks. Install written guidance, report missing protection and arrange a follow-up. If Node or the guard later goes missing, the commit hook warns and continues existing checks. Git 2.38+ is needed for conflict checks.
 - AskUserQuestion unavailable: ask in plain text and wait.
 - pandoc or Pillow missing: keep the original file in plans/originals/ or skip the picture, and note it in docs/README.md.
 
@@ -153,7 +149,7 @@ Install, or in Upkeep mode update:
 2. `kit/settings-hooks.json` → merge or update its four hook entries once by event and guard action into `.claude/settings.json`, or copy it there if the repo has none. Keep every hook and permission already there, and never touch `settings.local.json`.
    Also `kit/codex-hooks.json` → `.codex/hooks.json`, so Codex sessions run the same guard. If the repo already has a `.codex/hooks.json`, update the four guard actions without duplicating them or disturbing other hooks. Tell the owner that Codex will ask them to review and trust these hooks once (`/hooks`).
    Use .worktreeinclude only for approved non-secret configuration. Never copy secrets automatically.
-3. Inspect existing commit workflows and `git config --show-origin --get core.hooksPath` plus `git rev-parse --git-path hooks/pre-commit`. Confirm any intentional direct commits with the owner. Never modify global, shared or generated hooks. If the hook is managed, integrate via its supported project configuration or stop and report the gap. For an existing tracked POSIX pre-commit, preserve the shebang and existing checks. Insert the two non-comment kit lines once before any early exit or exec, never replace the original script. Test both failure paths. For a new setup copy `kit/pre-commit` to `.githooks/pre-commit`. Stage it with `git add --chmod=+x <path>`, set the executable bit on Unix and ensure LF via .gitattributes. Document one-time activation with `git config core.hooksPath .githooks` only for clones without competing hooks. Run doctor after activation.
+3. Inspect existing commit workflows and `git config --show-origin --get core.hooksPath` plus `git rev-parse --git-path hooks/pre-commit`. Confirm any intentional direct commits with the owner. Never modify global, shared or generated hooks. If the hook is managed, integrate via its supported project configuration or stop and report the gap. For an existing tracked POSIX pre-commit, preserve the shebang and existing checks. Insert the entire kit conditional block once before any early exit or exec, never replace the original script. Test both failure paths. For a new setup copy `kit/pre-commit` to `.githooks/pre-commit`. Stage it with `git add --chmod=+x <path>`, set the executable bit on Unix and ensure LF via .gitattributes. Document one-time activation with `git config core.hooksPath .githooks` only for clones without competing hooks. Run doctor after activation.
 4. `kit/working-together.md` → `docs/working-together.md`. Fill in the "This repo" section at the end (default branch, owners, check command, path of the main project folder) and replace `<default>` and `<repo>` in the commands. Keep the four rules as they are. Drop the ROADMAP mentions if the repo has no docs/ROADMAP.md.
 5. AGENTS.md carries the four rules (copy them from `kit/AGENTS.md`, filling in `<repo>` and `<default>`). CLAUDE.md becomes the single line `@AGENTS.md`. GEMINI.md gets that line plus "If the line above did not load a file, open AGENTS.md and follow it.", because the import is confirmed for Claude Code only. Move any rules they held into AGENTS.md first, so nothing is lost and nothing is said twice.
 6. Add working-together.md to the reading order in docs/README.md, and add a decision record (Proposed until the owner merges) for adopting the rules.
@@ -162,7 +158,8 @@ Install, or in Upkeep mode update:
    - Claude desktop app: start sessions with their own worktree.
    - T3 Code: Settings, new threads, set the default to a new worktree (the setting is `defaultThreadEnvMode`). T3 keeps its worktrees under `~/.t3/worktrees`, so say so if that drive is short of space.
    - A tool with no worktree option: create a linked worktree with Git and point the tool there.
-   - Cloud sessions and dedicated clones also need linked worktrees. The guard protects every primary checkout.
+   - Cloud sessions and dedicated clones also need linked worktrees. The guard protects every primary checkout by default.
+   - Review the optional local exceptions in working-together.md with the owner. Keep them off unless explicitly approved. Standalone feature branches, ignored file edits and clean fast-forward updates each have a separate setting.
 9. Commit the install, then test in the PR branch before shipping (before the commit, `status` lists your own new files as changes that aren't yours):
    - `node .claude/hooks/agent-guard.mjs status` prints the folder, branch and worktrees.
    - In a disposable linked worktree with no active session, simulate two agents. The second must be refused (exit 2). Never release the current session to run this test.
@@ -174,7 +171,7 @@ Install, or in Upkeep mode update:
 
 Describe the checks and limits from docs/working-together.md. The guard protects the main checkout independently of branch, serializes claims, checks every direct patch target and recognizes common shell writes. Unknown shell constructs, scripts and untrusted hooks can escape coverage. Never rely on it as a sandbox.
 
-State in the PR which clients were tested, which hooks are active, what the owner needs to trust, and any gaps. Codex claims persist until SessionEnd or confirmed release. Claude also checks process liveness. Fetched PR tips and committed work only are compared, scoped to this branch's changed files. Checks can be incomplete. Other agents depend on Git hooks and separate worktrees. Two agents picking the same task still need a shared task tracker.
+State in the PR which clients were tested, which hooks are active, what the owner needs to trust, and any gaps. Codex claims end on SessionEnd, confirmed release or 24 hours of inactivity. Claude also checks process liveness. Only committed work is compared. Cached origin tips can be used with a warning for same-repo PRs, scoped to this branch's changed files. Checks can be incomplete. Other agents depend on Git hooks and separate worktrees. Two agents picking the same task still need a shared task tracker.
 
 ## 8. SharePoint or OneDrive library (no git)
 

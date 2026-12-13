@@ -31,7 +31,7 @@ A branch without its own folder is not enough. Two agents in one folder share th
 - Session start reports the checkout, existing edits, commit identity and open PRs. A short exclusive lock allows only one session to take a worktree claim. Contending writers must retry or use another worktree.
 - Direct edits, every patch path including move destinations, common shell writes and recognized Git changes are checked against the main checkout, default branch and other sessions' claims. The guard rejects malformed hook input and unreadable claims. It blocks common force pushes and broad commands that discard pre-existing work.
 - Stop checks tracked changes in the current worktree. Once per new commit observed at Stop, Git tries merging other linked branches and fetched PR tips. Only conflicts in files this branch changed are reported. A missing PR list, unfetched tip, time limit or comparison failure produces an incomplete result.
-- A Claude claim can be reclaimed when its process dies. Codex claims survive idle time until SessionEnd. If a crash leaves a claim, confirm the previous session is finished before running `node .claude/hooks/agent-guard.mjs release`. See the [recovery instructions](docs/working-together.md) for stale locks.
+- A Claude claim can be reclaimed when its process dies. Codex claims expire after 24 hours without a guarded action or at SessionEnd. Concurrent hooks wait up to two seconds and recover abandoned locks. If a crash leaves a claim, confirm the previous session is finished before running `node .claude/hooks/agent-guard.mjs release`. See the [recovery instructions](docs/working-together.md) for stale locks.
 
 ## Check an installation
 
@@ -45,11 +45,21 @@ node .claude/hooks/agent-guard.mjs conflicts
 
 **Doctor** works offline. It checks tool versions, the effective executable Git hook, both clients' hook definitions, required files, checkout protection and claim state. Exit 1 means an installation check failed. Review trust in each client separately. On a fresh clone with no existing hooks, activate the Git hook once with `git config core.hooksPath .githooks`. Preserve existing hooks and hook managers as described in [setup](skills/play-nice/SKILL.md).
 
-**Status and conflicts** can use the signed-in GitHub CLI to read PR metadata. So can SessionStart and Stop. Set `AGENT_GUARD_OFFLINE=1` or pass `--offline` to skip network access. This repo's automatic hooks use offline mode. Conflict checks return 1 on conflicts or incomplete coverage. Fetch missing tips and retry. The guard checks up to 101 PRs and reports when the cap is reached. The skill separately reads the published version from GitHub.
+**Status and conflicts** can use the signed-in GitHub CLI to read PR metadata. So can SessionStart and Stop. Set `AGENT_GUARD_OFFLINE=1` or pass `--offline` to skip network access. This repo's automatic hooks use offline mode. Conflict checks return 1 on conflicts or incomplete coverage. For same-repo PRs a cached origin branch can be compared with an explicit warning. Fetch missing tips and retry. The guard checks up to 101 PRs and reports when the cap is reached. The skill separately reads the published version from GitHub.
+
+## Optional local exceptions
+
+All three options default to off. With owner approval, set only the needed keys in that clone with `git config --local <key> true`. Set a key to false to restore protection. Local config applies to the clone and all linked worktrees. Written owner rules still apply.
+
+| Key | Effect |
+|---|---|
+| `playnice.allowStandalone` | Permit a named feature branch in a standalone clone. Adding a linked worktree protects the primary checkout again. |
+| `playnice.allowIgnored` | Permit direct file edits and patch paths that Git confirms are ignored. Tracked files remain protected. This does not grant permission to read or expose secrets. |
+| `playnice.allowFastForward` | Permit only plain `git pull --ff-only` in a clean primary checkout on the default branch. Get any required network approval first. |
 
 ## Limits
 
-- These checks help prevent mistakes. Scripts, aliases, complex shell syntax and tools that do not invoke hooks can still write files. Give every task its own linked worktree. Keep one session per worktree. Git hooks require local activation and client hooks require trust.
+- These checks help prevent mistakes. Scripts, aliases, complex shell syntax and tools that do not invoke hooks can still write files. Give every task its own linked worktree. Keep one session per worktree. If Node or the script is missing, pre-commit warns and continues other checks. Git hooks require local activation and client hooks require trust.
 - Windows Codex CLI 0.177.4 was exercised with a local test provider for session start, a blocked shell write and session end. Patch coverage uses simulated events. See [Codex hook configuration](https://developers.openai.com/codex/hooks/). Claude Code was previously tried on Windows. Gemini relies on written rules and the Git hook.
 - Untracked files, uncommitted work on other branches and duplicate task assignments need human review. A shared task tracker can help.
 - The SharePoint and OneDrive guidance is untested. It relies on Microsoft's versioning and check-out features.
@@ -67,7 +77,7 @@ Then, in a session opened on your repo, type `/play-nice` or ask for the repo to
 
 ## Other agents (Codex, Gemini and others)
 
-Any capable agent can run full setup from accessible sources. Record gaps in docs/README.md. Clone this repo somewhere every agent can read, and point the agent's skills folder at `skills/play-nice` in the clone. The skill checks `VERSION` on GitHub at the start of every use and tells the agent to `git pull` when its copy is behind.
+Any capable agent can run full setup from accessible sources. Record gaps in docs/README.md. Clone this repo somewhere every agent can read, and point the agent's skills folder at `skills/play-nice` in the clone. The skill checks `VERSION` on GitHub at the start of every use and asks permission before updating.
 
 ## Update
 
@@ -75,7 +85,7 @@ Any capable agent can run full setup from accessible sources. Record gaps in doc
 /plugin marketplace update play-nice
 ```
 
-The current version is in `VERSION`. It must match `version` in `.claude-plugin/plugin.json` and in the skill's front matter. The tests check this.
+The current version is in `VERSION`. It must match the plugin manifest. The skill metadata accepts name and description. The tests check this.
 
 ## Remove from a repo
 
