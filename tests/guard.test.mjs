@@ -137,6 +137,21 @@ test('changes to different files are not reported as conflicts', () => {
   assert.match(guard(wa, 'conflicts').out, /No conflicts/);
 });
 
+test('a conflict between another branch and the default branch is not reported', () => {
+  // main and task-b both change b.txt. task-a never touched it, so it is not task-a's conflict.
+  const wm = path.join(root, 'wm');
+  git(main, 'worktree', 'add', '-q', '--detach', wm, 'main');
+  fs.writeFileSync(path.join(wm, 'b.txt'), 'changed on main\n');
+  git(wm, 'commit', '-q', '-am', 'main change');
+  git(main, 'update-ref', 'refs/heads/main', git(wm, 'rev-parse', 'HEAD'));
+  git(main, 'worktree', 'remove', '--force', wm);
+  fs.writeFileSync(path.join(wb, 'b.txt'), 'changed on B\n');
+  git(wb, 'commit', '-q', '-am', 'B stale change');
+  git(wa, 'merge', '-q', '--no-edit', 'main');
+  assert.match(guard(wa, 'conflicts').out, /No conflicts/);
+  git(wb, 'reset', '-q', '--hard', 'HEAD~1');
+});
+
 test('a crashed session frees its folder at once', async () => {
   const gone = new Promise((resolve) => procA.once('exit', resolve));
   procA.kill('SIGKILL');

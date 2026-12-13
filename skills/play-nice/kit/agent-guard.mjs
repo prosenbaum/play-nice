@@ -207,13 +207,22 @@ function conflicts(r, prs) {
     if (others.has('refs/heads/' + pr.headRefName)) others.set('refs/heads/' + pr.headRefName, `pull request #${pr.number} [${pr.headRefName}]`);
     else if (git(['rev-parse', '--verify', '--quiet', ref], r.top)) others.set(ref, `pull request #${pr.number} [${pr.headRefName}]`);
   }
+  // Report only files this branch itself changed. A conflict in any other file is between the
+  // other branch and the default branch (a stale branch, say), and is not this session's to fix.
+  let mine = null;
+  for (const base of ['refs/remotes/origin/' + r.def, 'refs/heads/' + r.def]) {
+    if (!git(['rev-parse', '--verify', '--quiet', base], r.top)) continue;
+    const out = git(['diff', '--name-only', `${base}...HEAD`], r.top);
+    if (out !== null) mine = new Set(out.split('\n').filter(Boolean));
+    break;
+  }
   const found = [];
   for (const [ref, label] of [...others].slice(0, 20)) {
     try {
       execFileSync('git', ['merge-tree', '--write-tree', '--name-only', 'HEAD', ref], { cwd: r.top, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 10000 });
     } catch (e) {
       if (e.status !== 1 || !e.stdout) continue; // 1 means conflicts. Anything else: can't tell, say nothing.
-      const files = e.stdout.split('\n\n')[0].split('\n').slice(1).filter(Boolean);
+      const files = e.stdout.split('\n\n')[0].split('\n').slice(1).filter((f) => f && (!mine || mine.has(f)));
       if (files.length) found.push({ label, files });
     }
   }
