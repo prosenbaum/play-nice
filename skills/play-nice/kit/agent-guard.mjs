@@ -27,7 +27,7 @@ const GIT_CHANGING =
 const DISCARDS_ALL =
   /\bgit\s+(?:-C\s+\S+\s+)?(reset\s+--hard|clean\s+-[a-zA-Z]*f|checkout\s+(?:--\s+)?\.(?:\s|$)|restore\s+(?:--\S+\s+)*\.(?:\s|$)|stash\b)/;
 
-const FORCE_PUSH = /\bgit\s+(?:-C\s+\S+\s+)?push\b[^|;&]*\s(--force\b|--force-with-lease\b|-f\b)/;
+const FORCE_PUSH = /\bgit\s+(?:-C\s+(?:"[^"]+"|'[^']+'|\S+)\s+)?push\b[^|;&]*\s(--force\b|--force-with-lease\b|-f\b)/;
 
 // The process that owns a claim is the Claude Code session that ran this hook (our parent).
 // AGENT_GUARD_PID overrides it for tests.
@@ -187,9 +187,9 @@ function liveForeign(claim, sid) {
 
 // Open pull requests are the list of work already taken. Needs the GitHub CLI, signed in.
 function fetchPrs(r) {
-  if (process.env.AGENT_GUARD_OFFLINE === '1') return null;
+  if (process.env.AGENT_GUARD_OFFLINE === '1' || process.argv.includes('--offline')) return null;
   try {
-    const out = execFileSync('gh', ['pr', 'list', '--state', 'open', '--limit', '101', '--json', 'number,title,headRefName,isDraft,files,isCrossRepository,headRefOid'], {
+    const out = execFileSync('gh', ['pr', 'list', '--state', 'open', '--limit', '101', '--json', 'number,title,headRefName,isDraft,files,headRefOid'], {
       cwd: r.top, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 8000,
     });
     const prs = JSON.parse(out);
@@ -200,7 +200,7 @@ function fetchPrs(r) {
 }
 
 function prLines(prs) {
-  if (!prs) return ['Open pull requests could not be listed (GitHub CLI missing or signed out). Check GitHub for work in progress before choosing yours.'];
+  if (!prs) return ['Open pull requests could not be listed (offline, GitHub CLI unavailable or signed out). Check GitHub for work in progress before choosing yours.'];
   if (!prs.length) return ['No open pull requests.'];
   const lines = ['Open pull requests (work already taken; do not start a task that changes the same files without telling the owner):'];
   for (const pr of prs) {
@@ -226,13 +226,17 @@ function conflicts(r, prs) {
   for (const m of (trees || '').matchAll(/^branch refs\/heads\/(.+)$/gm)) {
     if (m[1] !== r.branch && m[1] !== r.def) others.set('refs/heads/' + m[1], `branch ${m[1]} (another folder on this computer)`);
   }
+  // Compare the exact PR commit, including fetched forks. Never substitute a
+  // stale local branch with a matching name. One batch lookup bounds startup.
+  const head = git(['rev-parse', 'HEAD'], r.top);
+  const refs = git(['for-each-ref', '--format=%(objectname) %(refname)', 'refs/heads', 'refs/remotes'], r.top);
+  const fetched = new Map((refs || '').split('\n').map(line => line.split(' ')));
+  if (refs === null) warnings.push('Local refs unavailable');
   for (const pr of prs || []) {
-    if (pr.headRefOid === git(['rev-parse', 'HEAD'], r.top)) continue;
-    if (pr.isCrossRepository) { warnings.push('Fork PR #' + pr.number + ' requires manual comparison'); continue; }
-    const ref = 'refs/remotes/origin/' + pr.headRefName;
-    if (git(['rev-parse', '--verify', '--quiet', 'refs/heads/' + pr.headRefName], r.top) === pr.headRefOid) others.set('refs/heads/' + pr.headRefName, `pull request #${pr.number} [${pr.headRefName}]`);
-    else if (git(['rev-parse', '--verify', '--quiet', ref], r.top) === pr.headRefOid) others.set(ref, `pull request #${pr.number} [${pr.headRefName}]`);
-    else warnings.push('Fetch PR #' + pr.number + ' before comparing');
+    if (pr.headRefOid === head) continue;
+    const ref = fetched.get(pr.headRefOid);
+    if (!ref) warnings.push('Fetch PR #' + pr.number + ' before comparing');
+    else others.set(ref, 'pull request #' + pr.number + ' [' + pr.headRefName + ']');
   }
   // Report only files this branch itself changed. A conflict in any other file is between the
   // other branch and the default branch (a stale branch, say), and is not this session's to fix.
@@ -243,12 +247,13 @@ function conflicts(r, prs) {
     if (out !== null) mine = new Set(out.split('\n').filter(Boolean));
     break;
   }
+  if (!mine) warnings.push('Could not determine files changed from ' + r.def);
   const found = [];
   const deadline = Date.now() + 12000;
   for (const [ref, label] of others) {
-    if (Date.now() > deadline) { warnings.push('Comparison time limit reached'); break; }
+    if (Date.now() >= deadline) { warnings.push('Comparison time limit reached'); break; }
     try {
-      execFileSync('git', ['merge-tree', '--write-tree', '--name-only', 'HEAD', ref], { cwd: r.top, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 10000 });
+      execFileSync('git', ['merge-tree', '--write-tree', '--name-only', 'HEAD', ref], { cwd: r.top, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: Math.max(1, deadline - Date.now()) });
     } catch (e) {
       if (e.status !== 1 || !e.stdout) { warnings.push('Could not compare ' + label); continue; }
       const files = e.stdout.split('\n\n')[0].split('\n').slice(1).filter((f) => f && (!mine || mine.has(f)));
@@ -359,15 +364,15 @@ function claimTarget(dir, sid, command = '') {
 }
 
 // Recognize common direct writes. This is not a shell interpreter or a sandbox.
-const WRITE_CMD = /(?:^|\s)(?:rm|mv|cp|touch|mkdir|tee|truncate|del|move|copy|ren|set-content|add-content|clear-content|remove-item|move-item|copy-item|rename-item|new-item|out-file|sc|ac|ni|ri|sed\s+-i)\s+(.+)/i;
+const WRITE_CMD = /^\s*(?:rm|mv|cp|touch|mkdir|tee|truncate|del|move|copy|ren|set-content|add-content|clear-content|remove-item|move-item|copy-item|rename-item|new-item|out-file|sc|ac|ni|ri|sed\s+-i)\s+(.+)/i;
 const REDIRECT = /(?:^|[^>&])>>?\s*("[^"]+"|'[^']+'|[^\s>&]+)/g;
 const unquote = word => word.replace(/^["']|["']$/g, '');
 
 function shellTargets(base, command) {
-  if (!command) block('Missing command');
+  if (typeof command !== 'string' || !command.trim()) block('Missing command');
   if (FORCE_PUSH.test(command) || /\bgit\s+push\b[^|;&]*\s\+\S/.test(command)) block('Blocked: no force-push.');
   const targets = new Set();
-  for (const part of command.split(/[;&|\n]+/)) {
+  for (const part of command.replace(/\d*>&\d+/g, '').split(/[;&|\n]+/)) {
     const cd = /^\s*(?:cd|chdir|set-location|pushd)\s+(?:-LiteralPath\s+|-Path\s+)?(.+?)\s*$/i.exec(part);
     if (cd) base = path.resolve(base, unquote(cd[1]));
     const gitCmd = GIT_CHANGING.exec(part);
@@ -376,12 +381,14 @@ function shellTargets(base, command) {
     const paths = [...part.matchAll(REDIRECT)].map(m => m[1]);
     if (writes) {
       const args = writes[1].match(/"[^"]+"|'[^']+'|\S+/g) || [];
-      paths.push(...args.filter(a => !a.startsWith('-')));
+      const positional = args.filter(a => !a.startsWith('-'));
+      if (/^\s*(cp|copy|copy-item)\s/i.test(part)) paths.push(...positional.slice(-1));
+      else paths.push(...positional);
     }
     for (const arg of paths) {
       const file = unquote(arg);
       if (/^(?:nul|\$null|\/dev\/null)$/i.test(file)) continue;
-      const target = path.resolve(base, file);
+      const target = norm(path.resolve(base, file));
       targets.add(fs.existsSync(target) && fs.statSync(target).isDirectory() ? target : path.dirname(target));
     }
   }
@@ -391,7 +398,7 @@ function shellTargets(base, command) {
 function preTool(input, sid) {
   const tool = input.tool_name;
   const ti = input.tool_input || {};
-  const base = input.cwd || process.cwd();
+  const base = path.resolve(input.cwd || process.cwd(), ti.workdir || ti.cwd || '.');
   if (!tool) block('Missing tool name');
   if (SHELL_TOOLS.has(tool)) {
     const command = ti.command || ti.cmd;
@@ -405,7 +412,7 @@ function preTool(input, sid) {
     files.push(m[1].trim());
   }
   if (!files.length) block('Missing edit target');
-  const dirs = new Set(files.map(file => path.dirname(path.resolve(base, file))));
+  const dirs = new Set(files.map(file => path.dirname(norm(path.resolve(base, file)))));
   for (const dir of dirs) claimTarget(dir, sid);
 }
 
@@ -484,7 +491,7 @@ function main() {
 
   const input = JSON.parse(fs.readFileSync(0, 'utf8'));
   const sid = input.session_id;
-  if (!sid) block('Missing session ID');
+  if (typeof sid !== 'string' || !sid) block('Missing session ID');
   // SessionEnd has a short deadline. Resolve Git once and release every linked
   // worktree this session touched, including edits made from another cwd.
   if (mode === 'session-end') {
@@ -508,7 +515,8 @@ function main() {
   if (mode === 'session-start') {
     if (!protectedFolder(r)) locked(r, () => {
       const claim = readClaim(r);
-      if (!liveForeign(claim, sid)) touch(r, sid, claim);
+      if (liveForeign(claim, sid)) block('STOP: another session owns ' + r.top + '. ' + worktreeHelp(r));
+      touch(r, sid, claim);
     });
     console.log(report(r, sid).text);
     return;

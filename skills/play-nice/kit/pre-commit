@@ -1,4 +1,4 @@
 #!/bin/sh
-# Refuses commits on the default branch for every agent and person. See docs/working-together.md.
+# Refuses commits in the main checkout and on the default branch for every agent and person. See docs/working-together.md.
 command -v node >/dev/null 2>&1 || { echo "play-nice requires Node" >&2; exit 1; }
 node "$(git rev-parse --show-toplevel)/.claude/hooks/agent-guard.mjs" pre-commit || exit 1

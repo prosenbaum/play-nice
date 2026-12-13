@@ -254,3 +254,35 @@ test('doctor checks the effective Git hook and both clients offline', () => {
   git(wa, 'config', 'core.hooksPath', '.other');
   assert.equal(guard(wa, 'doctor').code, 1);
 });
+
+test('existing checks run after the guard and can still reject a commit', () => {
+  git(wa, 'config', 'core.hooksPath', '.githooks');
+  const file = path.join(wa, '.githooks', 'pre-commit');
+  fs.appendFileSync(file, 'echo "existing hook rejected" >&2\nexit 1\n');
+  const result = spawnSync('git', ['commit', '--allow-empty', '-m', 'test'], { cwd: wa, encoding: 'utf8' });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /existing hook rejected/);
+});
+
+test('session end clears its own claims across worktrees only', () => {
+  const codex = { agent: 'codex' };
+  const act = (cwd, sid) => guard(cwd, 'pre-tool', edit(sid, cwd, 'a.txt'), codex).code;
+  assert.equal(act(wa, 'S'), 0);
+  assert.equal(act(wb, 'T'), 0);
+  assert.equal(guard(main, 'session-end', sess('S', main), codex).code, 0);
+  assert.equal(fs.existsSync(claimFile('wa')), false);
+  assert.equal(fs.existsSync(claimFile('wb')), true);
+  assert.equal(guard(wb, 'session-end', sess('T', wb), codex).code, 0);
+});
+
+test('shell target checks allow reads and protect occupied worktrees', () => {
+  assert.equal(guard(wa, 'pre-tool', edit('A', wa, 'b.txt'), { agent: 'codex' }).code, 0);
+  for (const command of ['Get-Content ../wa/a.txt', 'git status 2>&1', 'cp ../wa/a.txt ../wb/b.txt']) {
+    assert.equal(guard(wb, 'pre-tool', bash('B', wb, command), { agent: 'codex' }).code, 0, command);
+  }
+  for (const command of ['echo test >> ../wa/a.txt', 'Copy-Item b.txt ../wa/b.txt', 'Set-Content -Path "../wa/b.txt" -Value x']) {
+    assert.equal(guard(wb, 'pre-tool', bash('B', wb, command), { agent: 'codex' }).code, 2, command);
+  }
+  guard(wa, 'release');
+  guard(wb, 'release');
+});
