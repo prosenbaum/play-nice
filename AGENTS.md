@@ -17,3 +17,4 @@ Project rules:
 - Get permission for remote operations and deletion. Use local project paths approved by the owner.
 - Run `node --test`. Activate Git hooks with `git config core.hooksPath .githooks` only if no existing hooks would be displaced.
 - End commits and PR bodies with `Agent: <tool>/<model>`.
+- Run `bash .githooks/checks.sh` locally. After committing, use `bash .githooks/push` in Git Bash to push your own branch and publish `local-checks` for that exact commit. A plain push runs the active hook but does not publish a status. Never bypass the checks. A missing result is unverified. GitHub CI runs only on manual dispatch. Keep deployments and security checks independent.
