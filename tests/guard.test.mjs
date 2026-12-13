@@ -51,6 +51,7 @@ before(() => {
   fs.copyFileSync(path.join(KIT, 'pre-commit'), path.join(main, '.githooks', 'pre-commit'));
   fs.writeFileSync(path.join(main, 'a.txt'), 'line1\nline2\nline3\n');
   fs.writeFileSync(path.join(main, 'b.txt'), 'keep\n');
+  fs.chmodSync(path.join(main, '.githooks', 'pre-commit'), 0o755);
   git(main, 'add', '.');
   git(main, 'update-index', '--chmod=+x', '.githooks/pre-commit');
   git(main, 'commit', '-q', '-m', 'init');
@@ -136,12 +137,10 @@ test('changes to different files are not reported as conflicts', () => {
   assert.match(guard(wa, 'conflicts').out, /No conflicts/);
 });
 
-test('a crashed session frees its folder at once', () => {
-  procA.kill();
-  const deadline = Date.now() + 5000;
-  while (Date.now() < deadline) {
-    try { process.kill(procA.pid, 0); } catch { break; }
-  }
+test('a crashed session frees its folder at once', async () => {
+  const gone = new Promise((resolve) => procA.once('exit', resolve));
+  procA.kill('SIGKILL');
+  await gone;
   assert.equal(guard(wa, 'pre-tool', edit('C', wa, 'a.txt'), { pid: procB.pid }).code, 0);
 });
 

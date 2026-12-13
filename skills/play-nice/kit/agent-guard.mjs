@@ -113,11 +113,23 @@ function writeClaim(r, claim) {
   } catch {}
 }
 
+// On macOS and Linux a process that has exited can linger in the process list until its
+// parent collects it. It still answers a signal check, so look at its state too.
+function zombie(pid) {
+  try {
+    if (process.platform === 'win32') return false;
+    if (process.platform === 'linux') return fs.readFileSync(`/proc/${Number(pid)}/stat`, 'utf8').split(') ').pop().startsWith('Z');
+    return execFileSync('ps', ['-o', 'stat=', '-p', String(Number(pid))], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 8000 }).trim().startsWith('Z');
+  } catch {
+    return false;
+  }
+}
+
 function pidAlive(pid) {
   if (!pid) return false;
   try {
     process.kill(pid, 0);
-    return true;
+    return !zombie(pid);
   } catch (e) {
     return e.code === 'EPERM';
   }
