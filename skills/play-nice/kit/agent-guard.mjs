@@ -54,8 +54,13 @@ function git(args, cwd) {
   }
 }
 
+// Resolve links, so a folder reached through a linked path (macOS /var, a junction, a symlink)
+// is still recognised as the same folder.
 function norm(p) {
-  const r = path.resolve(p);
+  let r = path.resolve(p);
+  try {
+    r = fs.realpathSync.native(r);
+  } catch {}
   return process.platform === 'win32' ? r.toLowerCase() : r;
 }
 
