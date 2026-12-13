@@ -80,6 +80,7 @@ The aim is to move what agents know about the project out of any one tool and in
 AGENTS.md          a few lines of links + rules, read by every agent (never served, no secrets)
 CLAUDE.md  GEMINI.md   one line each: @AGENTS.md
 .claude/           settings.json hooks + hooks/agent-guard.mjs (section 7)
+.codex/            hooks.json, the same guard for Codex sessions (section 7)
 docs/
   README.md        start here: reading order, folder map, "master copy" note, what's left out and why, how to keep current
   working-together.md   rules for several agents at once (section 7)
@@ -126,7 +127,7 @@ Memory, after the PR merges (before that, main has no docs/ and pointers would d
 ## 6. Ship
 
 - Full test suite and build once at the end, and report counts.
-- `git add` only the paths you changed (docs/, .claude/, the git hooks folder, AGENTS.md, CLAUDE.md, GEMINI.md, PRODUCT.md, the test). Never `git add -A` (stray symlinks like node_modules, and other agents' files).
+- `git add` only the paths you changed (docs/, .claude/, .codex/, the git hooks folder, AGENTS.md, CLAUDE.md, GEMINI.md, PRODUCT.md, the test). Never `git add -A` (stray symlinks like node_modules, and other agents' files).
 - PR body: what's in docs/, privacy checks run, what was left out, merge method, test results, and that the hooks start working in each folder once it contains the merged default branch. Assign the owner and subscribe to PR activity.
 
 ## 7. Working rules for several agents (every repo, and kept current)
@@ -135,28 +136,32 @@ This is what makes the skill's rules apply in every later session, in every tool
 
 Install, or in Upkeep mode update:
 
-1. `kit/agent-guard.mjs` → `.claude/hooks/agent-guard.mjs`, unchanged. Its first line carries a version (`agent-guard v1`). If the repo's copy is older than the kit's, replace it.
+1. `kit/agent-guard.mjs` → `.claude/hooks/agent-guard.mjs`, unchanged. Its first line carries a version (`agent-guard v2`). If the repo's copy is older than the kit's, replace it.
 2. `kit/settings-hooks.json` → merge its four hook entries into `.claude/settings.json`, or copy it there if the repo has none. Keep every hook and permission already there, and never touch `settings.local.json`.
+   Also `kit/codex-hooks.json` → `.codex/hooks.json`, so Codex sessions run the same guard. If the repo already has a `.codex/hooks.json`, merge the four entries into it. Tell the owner that Codex will ask them to review and trust these hooks once (`/hooks`).
+   If new folders need files that git ignores (`.env` and similar), list them in `.worktreeinclude` at the top of the repo. Never list a file there without telling the owner, since it gets copied into every agent's folder.
 3. First check whether anything commits straight to the default branch on purpose (a bot, a data job, the owner's habit): `git log origin/<default> --first-parent --no-merges -20 --format="%an %s"` lists recent direct commits. If there are any that aren't the first commits of the repo, ask the owner before installing this hook. Then `kit/pre-commit` → the repo's git hooks folder (`git config core.hooksPath`, usually `.githooks/`). If a pre-commit hook exists, add the kit's two command lines to it. `git add` the file, then mark it executable with `git update-index --chmod=+x <path>`. Add `.githooks/* text eol=lf` to `.gitattributes` so Windows checkouts keep it runnable. If the repo has no hooks folder, create `.githooks/` and add the turn-on line (`git config core.hooksPath .githooks`) to AGENTS.md. A fresh clone has git hooks off until that line is run, and the session-start report reminds each Claude session to run it.
 4. `kit/working-together.md` → `docs/working-together.md`. Fill in the "This repo" section at the end (default branch, owners, check command, path of the main project folder) and replace `<default>` and `<repo>` in the commands. Keep the four rules as they are. Drop the ROADMAP mentions if the repo has no docs/ROADMAP.md.
 5. AGENTS.md carries the four rules (copy them from `kit/AGENTS.md`, filling in `<repo>` and `<default>`). CLAUDE.md becomes the single line `@AGENTS.md`. GEMINI.md gets that line plus "If the line above did not load a file, open AGENTS.md and follow it.", because the import is confirmed for Claude Code only. Move any rules they held into AGENTS.md first, so nothing is lost and nothing is said twice.
 6. Add working-together.md to the reading order in docs/README.md, and add a decision record (Proposed until the owner merges) for adopting the rules.
-7. Set up each tool the owner uses so its agents get their own folder without being asked. List the tools (ask if unsure), then for each one tell the owner the setting and ask before changing it:
+7. Optional, ask the owner first: task claiming. If several agents pick their own work from a list, two can take the same task before either has pushed, and nothing above catches that. A task tracker with atomic claiming closes the gap. Beads (github.com/gastownhall/beads) is the widely used one. Don't install it yourself: its installer downloads a program and adds its own hooks, so describe it and let the owner decide. If the repo already uses one, say so in the "This repo" section of docs/working-together.md.
+8. Set up each tool the owner uses so its agents get their own folder without being asked. List the tools (ask if unsure), then for each one tell the owner the setting and ask before changing it:
    - Claude desktop app: start sessions with their own worktree.
    - T3 Code: Settings, new threads, set the default to a new worktree (the setting is `defaultThreadEnvMode`). T3 keeps its worktrees under `~/.t3/worktrees`, so say so if that drive is short of space.
    - A tool with no worktree option: give it its own clone of the repo in a separate folder, never the main project folder.
    - Cloud sessions: nothing to do, each has its own clone.
-8. Commit the install, then test in the PR branch before shipping (before the commit, `status` lists your own new files as changes that aren't yours):
+9. Commit the install, then test in the PR branch before shipping (before the commit, `status` lists your own new files as changes that aren't yours):
    - `node .claude/hooks/agent-guard.mjs status` prints the folder, branch and worktrees.
    - A pretend second session is refused (exit code 2). First claim the folder as session `a`, then edit as session `b`:
      `echo '{"session_id":"a","cwd":"."}' | node .claude/hooks/agent-guard.mjs session-start`
      `echo '{"session_id":"b","cwd":".","tool_name":"Edit","tool_input":{"file_path":"README.md"}}' | node .claude/hooks/agent-guard.mjs pre-tool`
      then `node .claude/hooks/agent-guard.mjs release`.
+   - `node .claude/hooks/agent-guard.mjs conflicts` prints either the conflicting files or "No conflicts".
    - A commit on the default branch is refused. In a scratch clone of your branch (`git clone -b <branch> . ../<repo>-scratch`), run `git config core.hooksPath .githooks`, `git checkout -B <default>`, then `git commit --allow-empty -m test`. It must fail with the agent-guard message. Delete the scratch clone.
 
-What the hooks do, so you can tell the owner: at session start they report who else is in the folder, changes that were already there, whether the folder is on the default branch, and the open pull requests with the files each one touches. They block edits and commits on the default branch, block edits and git commands in a folder another running session is using, block force-pushes, and stop a turn from ending while that session's own tracked changes are uncommitted. A session keeps its folder for as long as it is running, with no time limit, and a crashed session frees it at once.
+What the hooks do, so you can tell the owner: at session start they report who else is in the folder, changes that were already there, whether the folder is on the default branch, who commits will be recorded as, the open pull requests with the files each one touches, and any real conflict with another branch in progress. They block edits and commits on the default branch, block edits and git commands in a folder another running session is using, block force-pushes, block commands that would discard changes that aren't the session's own, and stop a turn from ending while that session's own tracked changes are uncommitted. After each commit they try a merge in memory against every other branch in progress and report a conflict at once. A Claude session keeps its folder for as long as it is running, with no time limit, and a crashed session frees it at once.
 
-Limits to state in the PR body: the hooks need Node and run only in Claude Code. Every other agent gets AGENTS.md, the pre-commit hook and its own folder from step 7, and nothing can block it from editing a folder it has been given. Claude Code asks once per folder to trust the repo before running the hooks. The pull request list needs the GitHub CLI signed in, and it informs without blocking. Two agents given overlapping tasks before either has pushed can't be detected, so that is for the owner to avoid when handing out work.
+Limits to state in the PR body: the hooks need Node and run in Claude Code and Codex. The Codex hooks were written from OpenAI's hook documentation and have not been run against Codex, and Codex on Windows may need a `commandWindows` entry. Every other agent gets AGENTS.md, the pre-commit hook and its own folder from step 8, and nothing can block it from editing a folder it has been given. Each tool asks once to trust the repo's hooks before running them. The pull request list needs the GitHub CLI signed in. The conflict check compares committed work only, and sees a pull request's branch only after it has been fetched. Two agents given the same task before either has committed can't be detected, unless the repo uses a task tracker with claiming.
 
 ## 8. SharePoint or OneDrive library (no git)
 
@@ -180,3 +185,5 @@ Limits to tell the user: a personal OneDrive has version history but no required
 - Old design-tool files (PRODUCT.md, DESIGN.md) go stale quietly. Check them against the brief.
 - A Gemini agent started from T3 Code and a Claude agent in the desktop app shared one project folder on one computer, overwrote each other's uncommitted edits and opened PRs that conflicted. The repo had only CLAUDE.md, so the Gemini agent read no rules at all. Rules have to live in AGENTS.md, and each tool needs its own folder by setup, because hooks only reach Claude Code.
 - The git stash list is shared across all worktrees of a repo. Use `wip:` commits.
+- An agent that finds another agent's uncommitted edits may treat them as mess and run `git reset` or `git restore` to clean up, and a rule file alone doesn't reliably stop it. Separate folders are what prevents this, and the guard blocks those commands when changes that aren't the session's own are present.
+- Two files changing in the same pull requests is not a conflict. Only a trial merge tells. The guard uses `git merge-tree`, which changes nothing on disk.

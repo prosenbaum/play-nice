@@ -1,5 +1,5 @@
 {
  "name": "play-nice",
- "version": "1.2.0",
+ "version": "1.3.0",
  "description": "Sets up a git repo (GitHub first, other hosts too) so several AI agents of any type or provider (Claude, Gemini, Codex and others) can work in it at the same time without colliding, and so any agent can pick up where the last one left off. Installs shared working rules in AGENTS.md, a folder and branch per agent, hooks that enforce the rules, and a docs/ record of decisions and context. Use when someone wants a repo made safe for multiple or parallel agents, reports agents overwriting each other or opening conflicting pull requests, wants agent rules kept current across tools, or wants a project's context backed up into its repo. For a project kept in SharePoint or OneDrive it only points agents at Microsoft's own versioning and check-out."
 }
