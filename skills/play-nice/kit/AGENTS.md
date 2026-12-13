@@ -5,9 +5,9 @@ Read first: docs/README.md, docs/brief.md, docs/decisions/README.md.
 Several agents work here at once. Four rules, with the detail in docs/working-together.md:
 
 1. The main project folder is read-only. Never edit or commit there, or on the default branch.
-2. Before your first edit, make your own folder and branch: `git worktree add --no-track ../<repo>-<task> -b <task-branch> origin/<default>`. One task, one folder, one branch, one pull request.
+2. Use a dedicated clone on a feature branch or make a linked task worktree before your first edit: `git worktree add --no-track ../<repo>-<task> -b <task-branch> origin/<default>`. One task, one folder, one branch, one pull request.
 3. Commit every tracked change on your branch before you end a turn (`wip:` is fine). Never touch uncommitted changes you didn't make, and never run `git reset --hard`, `git clean` or `git stash` to get them out of the way.
-4. Read the open pull requests before choosing work (`gh pr list`), open a draft pull request after your first commit, and run `node .claude/hooks/agent-guard.mjs conflicts` before asking for a merge.
+4. Read the open pull requests before choosing work (`gh pr list`). With approval, open a draft pull request after your first commit. Run `node .claude/hooks/agent-guard.mjs conflicts` before asking for a merge.
 
 Project rules:
 

@@ -12,7 +12,7 @@ Run the skill once in a repo and it opens a pull request that adds:
 |---|---|
 | `AGENTS.md` | Four working rules, read by every agent. `CLAUDE.md` and `GEMINI.md` point to it. |
 | `docs/working-together.md` | The detail behind the rules. |
-| `.githooks/pre-commit` | Refuses commits on the default branch, for every agent and person. |
+| `.githooks/pre-commit` | Refuses commits on the default branch and in a primary checkout with linked worktrees when active. |
 | `.claude/hooks/agent-guard.mjs` and `.claude/settings.json` | Claude Code hooks that check the rules in every session. |
 | `.codex/hooks.json` | The same guard for Codex sessions. |
 | `docs/` | A record of decisions, the product brief and the roadmap, so context lives in the repo and not in one tool's memory. |
@@ -20,34 +20,49 @@ Run the skill once in a repo and it opens a pull request that adds:
 ## The four rules
 
 1. The main project folder is read-only. Nobody edits or commits there, or on the default branch.
-2. Each agent makes its own folder (a git worktree) and its own branch before its first edit. One task, one folder, one branch, one pull request.
+2. Each agent uses its own folder (a linked worktree or dedicated clone) and its own branch before its first edit. One task, one folder, one branch, one pull request.
 3. Each agent commits its work before ending a turn.
 4. Each agent reads the open pull requests before choosing work.
 
 A branch without its own folder is not enough. Two agents in one folder share the same files on disk, whatever branches they name.
 
-## What the hooks do
+## What the hooks check
 
-In Claude Code and Codex sessions:
+- Session start reports the checkout, existing edits, commit identity and open PRs. A short exclusive lock allows only one session to take a worktree claim. Contending writers must retry or use another worktree.
+- Direct edits, every patch path including move destinations, common shell writes and recognized Git changes are checked against the main checkout, default branch and other sessions' claims. The guard rejects malformed hook input and unreadable claims. It blocks common force pushes and broad commands that discard pre-existing work.
+- Stop checks tracked changes in the current worktree. Once per new commit observed at Stop, Git tries merging other linked branches and fetched PR tips. Only conflicts in files this branch changed are reported. A missing PR list, unfetched tip, time limit or comparison failure produces an incomplete result.
+- A Claude claim can be reclaimed when its process dies. Codex claims expire after 24 hours without a guarded action or at SessionEnd. Concurrent hooks wait up to two seconds and recover abandoned locks. A resumed task with a new session ID counts as a different session. If a crash leaves a claim, confirm the previous session is finished before running `node .claude/hooks/agent-guard.mjs release`. See the [recovery instructions](docs/working-together.md) for stale locks.
 
-- At session start they report who else is working in the folder, changes that were already there, who commits will be recorded as, and the open pull requests with the files each one touches.
-- They block edits and commits on the default branch.
-- They block edits and git commands in a folder that another running session is using. A Claude session keeps its folder for as long as it is running, with no time limit, and a crashed session frees it at once.
-- They block force-pushes, and commands that would discard uncommitted changes that are not the session's own (`git reset --hard`, `git clean`, `git stash` and similar).
-- They stop a turn from ending while that session's tracked changes are uncommitted.
-- After each commit they try a merge in memory against every other branch in progress (other folders on the same computer and fetched pull request branches) and report real conflicts at once. Any agent can run the same check by hand: `node .claude/hooks/agent-guard.mjs conflicts`.
+## Check an installation
 
-The guard is one Node script with no dependencies. It contacts nothing except the GitHub CLI, to list open pull requests.
+Run these in the project after setup. Use Node 18+ and Git 2.38+.
+
+```sh
+node .claude/hooks/agent-guard.mjs doctor
+node .claude/hooks/agent-guard.mjs status
+node .claude/hooks/agent-guard.mjs conflicts
+```
+
+**Doctor** works offline. It checks tool versions, the effective executable Git hook, both clients' hook definitions, required files, checkout protection and claim state. Exit 1 means an installation check failed. Review trust in each client separately. On a fresh clone with no existing hooks, activate the Git hook once with `git config core.hooksPath .githooks`. Preserve existing hooks and hook managers as described in [setup](skills/play-nice/SKILL.md).
+
+**Status and conflicts** can use the signed-in GitHub CLI to read PR metadata. So can SessionStart and Stop. Set `AGENT_GUARD_OFFLINE=1` or pass `--offline` to skip network access. This repo's automatic hooks use offline mode. Conflict checks return 1 on conflicts or incomplete coverage. For same-repo PRs a cached origin branch can be compared with an explicit warning. Fetch missing tips and retry. The guard checks up to 101 PRs and reports when the cap is reached. The skill separately reads the published version from GitHub.
+
+## Optional local exceptions
+
+Standalone feature branches are enabled by default. Ignored-file edits and fast-forward updates remain off. With owner approval, use `git config --local <key> true` or `false` to change a setting. Local config applies to the clone and all linked worktrees. Owner approval is a written rule. The guard cannot enforce who changes local Git config. An agent must never enable an exception on its own.
+
+| Key | Effect |
+|---|---|
+| `playnice.allowStandalone` | On by default. A dedicated clone can use a named feature branch. Adding any linked worktree protects the primary checkout again. Set this to false for a live folder or a shared checkout. |
+| `playnice.allowIgnored` | Permit direct file edits, patch paths and simple shell redirects that Git confirms are ignored. Tracked files remain protected. This does not grant permission to read or expose secrets. |
+| `playnice.allowFastForward` | Permit `git pull --ff-only` with no arguments or with `origin <default>` in a clean primary checkout on the default branch. Get any required network approval first. |
 
 ## Limits
 
-- The hooks need Node. They run in Claude Code and Codex. Other agents get `AGENTS.md`, the commit lock and the written rules. Nothing can block them from editing a folder they have been given, so give each tool its own folder (the skill walks through this).
-- The Codex hooks were written from OpenAI's hook documentation and have not been run against Codex yet.
-- The pull request list needs the GitHub CLI (`gh`), signed in. It informs and does not block.
-- The conflict check compares committed work only.
-- Two agents handed the same task before either has committed can't be detected. A task tracker with claiming, such as Beads, covers that, and the skill offers it as an option.
-- The guard's tests run on Windows, macOS and Linux. Real sessions have been tried only with the Claude Code command line on Windows.
-- For a project in SharePoint or OneDrive there is no git, so the skill only points agents at Microsoft's own version history, check-out and content approval. That part is untested.
+- These checks help prevent mistakes. The guard checks common shell operations, including redirects around heredocs. It does not interpret Python, JavaScript or other program bodies. Scripts, aliases, complex shell syntax and tools that do not invoke hooks can still write files. Give every task its own linked worktree or dedicated clone. Keep one session per worktree. If Node or the script is missing, pre-commit warns and continues other checks. Git hooks require local activation and client hooks require trust.
+- Windows Codex CLI 0.177.4 was exercised with a local test provider for session start, a blocked shell write and session end. Patch coverage uses simulated events. See [Codex hook configuration](https://developers.openai.com/codex/hooks/). Claude Code was previously tried on Windows. Gemini relies on written rules and the Git hook.
+- Untracked files, uncommitted work on other branches and duplicate task assignments need human review. A shared task tracker can help.
+- The SharePoint and OneDrive guidance is untested. It relies on Microsoft's versioning and check-out features.
 
 ## Install
 
@@ -60,20 +75,26 @@ In Claude Code:
 
 Then, in a session opened on your repo, type `/play-nice` or ask for the repo to be made safe for several agents. The skill tells you what it will push and waits for your OK before it does.
 
+## Other agents (Codex, Gemini and others)
+
+Any capable agent can run full setup from accessible sources. Record gaps in docs/README.md. Clone this repo somewhere every agent can read, and point the agent's skills folder at `skills/play-nice` in the clone. The skill checks `VERSION` on GitHub at the start of every use and asks permission before updating.
+
 ## Update
 
 ```
 /plugin marketplace update play-nice
 ```
 
+The current version is in `VERSION`. It must match the plugin manifest. The skill metadata accepts name and description. The tests check this.
+
 ## Remove from a repo
 
-Delete `.claude/hooks/agent-guard.mjs`, the four hook entries in `.claude/settings.json`, `.codex/hooks.json` and `.githooks/pre-commit`. The rules in `AGENTS.md` and `docs/working-together.md` are plain text and can stay or go.
+Remove only the play-nice entries from both client hook configurations and the Git pre-commit script. Preserve unrelated hooks. Restore the previous hooks path if setup changed it, then remove the guard when nothing references it. Keep the written rules if useful.
 
 ## Develop
 
 ```
-node --test tests/guard.test.mjs
+node --test
 ```
 
 The tests build a throwaway repo with two worktrees and play the part of agent sessions.
