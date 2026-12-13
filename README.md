@@ -60,11 +60,17 @@ In Claude Code:
 
 Then, in a session opened on your repo, type `/play-nice` or ask for the repo to be made safe for several agents. The skill tells you what it will push and waits for your OK before it does.
 
+## Other agents (Codex, Gemini and others)
+
+Clone this repo somewhere every agent can read, and point the agent's skills folder at `skills/play-nice` in the clone. The skill checks `VERSION` on GitHub at the start of every use and tells the agent to `git pull` when its copy is behind.
+
 ## Update
 
 ```
 /plugin marketplace update play-nice
 ```
+
+The current version is in `VERSION`. It must match `version` in `.claude-plugin/plugin.json` and in the skill's front matter. The tests check this.
 
 ## Remove from a repo
 
@@ -73,7 +79,7 @@ Delete `.claude/hooks/agent-guard.mjs`, the four hook entries in `.claude/settin
 ## Develop
 
 ```
-node --test tests/guard.test.mjs
+node --test
 ```
 
 The tests build a throwaway repo with two worktrees and play the part of agent sessions.

@@ -1,9 +1,22 @@
 ---
 name: "play-nice"
 description: "Sets up a git repo (GitHub first, other hosts too) so several AI agents of any type or provider (Claude, Gemini, Codex and others) can work in it at the same time without colliding, and so any agent can pick up where the last one left off. Installs shared working rules in AGENTS.md, a folder and branch per agent, hooks that enforce the rules, and a docs/ record of decisions and context. Use when someone wants a repo made safe for multiple or parallel agents, reports agents overwriting each other or opening conflicting pull requests, wants agent rules kept current across tools, or wants a project's context backed up into its repo. For a project kept in SharePoint or OneDrive it only points agents at Microsoft's own versioning and check-out."
+version: "1.4.0"
 ---
 
 # Play nice
+
+## Before each use: check you have the latest
+
+The one source of this skill is https://github.com/prosenbaum/play-nice. Copies on any computer can fall behind, so check on every use, before anything else:
+
+1. Read the latest version: `https://raw.githubusercontent.com/prosenbaum/play-nice/main/VERSION` (or `gh api repos/prosenbaum/play-nice/contents/VERSION --jq .content`, which is base64).
+2. Compare it with the `version:` line at the top of this file.
+3. If GitHub is newer, update and read this file again before going on:
+   - This skill's folder is inside a git clone of the repo: `git -C <that clone> pull --ff-only`.
+   - It came from the Claude Code plugin: ask the user to run `/plugin marketplace update play-nice`, then start again.
+   - Neither: download the repo's `skills/play-nice/` folder over this one.
+4. If GitHub can't be reached, say so in one line and carry on with this copy.
 
 Goal: any agent, from any tool, can walk into the project's repo and work safely alongside the others, starting from where the last one left off. Two things make that true, and this skill installs and maintains both in one PR:
 
