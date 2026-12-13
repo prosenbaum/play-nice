@@ -99,17 +99,30 @@ test('main exceptions are separate and only allow clean updates and ignored targ
   git(main, 'config', 'playnice.allowIgnored', 'false');
 });
 
-test('standalone feature branch option ends when a linked worktree exists', () => {
+test('standalone feature branches work by default until disabled or linked', () => {
   const clone = path.join(root, 'solo');
   git(root, 'clone', '-q', main, clone);
-  git(clone, 'config', 'playnice.allowStandalone', 'true');
+  git(clone, 'config', 'core.hooksPath', '.githooks');
+  git(clone, 'config', 'user.name', 'tester');
+  git(clone, 'config', 'user.email', 't@example.com');
+  const run = (command, sid = 'solo') => guard(clone, 'pre-tool', bash(sid, clone, command), { agent: 'codex' }).code;
+  assert.equal(run('git switch -c feature && git add a.txt'), 2);
+  assert.equal(run('git switch -c feature'), 0);
+  assert.equal(run('git checkout -b second', 'other'), 2);
   assert.equal(guard(clone, 'pre-commit').code, 1);
   git(clone, 'switch', '-qc', 'feature');
+  git(clone, 'commit', '--allow-empty', '-qm', 'standalone feature');
+  git(clone, 'config', 'playnice.allowStandalone', 'false');
+  assert.equal(guard(clone, 'pre-commit').code, 1);
+  assert.equal(guard(clone, 'pre-tool', edit('solo', clone, 'a.txt')).code, 2);
+  git(clone, 'config', '--unset', 'playnice.allowStandalone');
   assert.equal(guard(clone, 'pre-commit').code, 0);
   assert.equal(guard(clone, 'pre-tool', edit('solo', clone, 'a.txt'), { agent: 'codex' }).code, 0);
   guard(clone, 'session-end', sess('solo', clone), { agent: 'codex' });
   assert.equal(fs.existsSync(path.join(clone, '.git', 'agent-guard-claim.json')), false);
+  git(clone, 'config', 'playnice.allowStandalone', 'true');
   git(clone, 'worktree', 'add', '-q', '-b', 'task', path.join(root, 'linked'));
+  assert.equal(guard(clone, 'pre-tool', edit('solo', clone, 'a.txt')).code, 2);
   assert.equal(guard(clone, 'pre-commit').code, 1);
 });
 

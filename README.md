@@ -12,7 +12,7 @@ Run the skill once in a repo and it opens a pull request that adds:
 |---|---|
 | `AGENTS.md` | Four working rules, read by every agent. `CLAUDE.md` and `GEMINI.md` point to it. |
 | `docs/working-together.md` | The detail behind the rules. |
-| `.githooks/pre-commit` | Refuses commits in the main checkout and on the default branch when active. |
+| `.githooks/pre-commit` | Refuses commits on the default branch and in a primary checkout with linked worktrees when active. |
 | `.claude/hooks/agent-guard.mjs` and `.claude/settings.json` | Claude Code hooks that check the rules in every session. |
 | `.codex/hooks.json` | The same guard for Codex sessions. |
 | `docs/` | A record of decisions, the product brief and the roadmap, so context lives in the repo and not in one tool's memory. |
@@ -20,7 +20,7 @@ Run the skill once in a repo and it opens a pull request that adds:
 ## The four rules
 
 1. The main project folder is read-only. Nobody edits or commits there, or on the default branch.
-2. Each agent makes its own folder (a git worktree) and its own branch before its first edit. One task, one folder, one branch, one pull request.
+2. Each agent uses its own folder (a linked worktree or dedicated clone) and its own branch before its first edit. One task, one folder, one branch, one pull request.
 3. Each agent commits its work before ending a turn.
 4. Each agent reads the open pull requests before choosing work.
 
@@ -49,17 +49,17 @@ node .claude/hooks/agent-guard.mjs conflicts
 
 ## Optional local exceptions
 
-All three options default to off. With owner approval, set only the needed keys in that clone with `git config --local <key> true`. Set a key to false to restore protection. Local config applies to the clone and all linked worktrees. Owner approval is a written rule. The guard cannot enforce who changes local Git config. An agent must never enable an exception on its own.
+Standalone feature branches are enabled by default. Ignored-file edits and fast-forward updates remain off. With owner approval, use `git config --local <key> true` or `false` to change a setting. Local config applies to the clone and all linked worktrees. Owner approval is a written rule. The guard cannot enforce who changes local Git config. An agent must never enable an exception on its own.
 
 | Key | Effect |
 |---|---|
-| `playnice.allowStandalone` | Permit a named feature branch in a standalone clone. Adding a linked worktree protects the primary checkout again. |
+| `playnice.allowStandalone` | On by default. A dedicated clone can use a named feature branch. Adding any linked worktree protects the primary checkout again. Set this to false for a live folder or a shared checkout. |
 | `playnice.allowIgnored` | Permit direct file edits, patch paths and simple shell redirects that Git confirms are ignored. Tracked files remain protected. This does not grant permission to read or expose secrets. |
 | `playnice.allowFastForward` | Permit `git pull --ff-only` with no arguments or with `origin <default>` in a clean primary checkout on the default branch. Get any required network approval first. |
 
 ## Limits
 
-- These checks help prevent mistakes. The guard checks common shell operations, including redirects around heredocs. It does not interpret Python, JavaScript or other program bodies. Scripts, aliases, complex shell syntax and tools that do not invoke hooks can still write files. Give every task its own linked worktree. Keep one session per worktree. If Node or the script is missing, pre-commit warns and continues other checks. Git hooks require local activation and client hooks require trust.
+- These checks help prevent mistakes. The guard checks common shell operations, including redirects around heredocs. It does not interpret Python, JavaScript or other program bodies. Scripts, aliases, complex shell syntax and tools that do not invoke hooks can still write files. Give every task its own linked worktree or dedicated clone. Keep one session per worktree. If Node or the script is missing, pre-commit warns and continues other checks. Git hooks require local activation and client hooks require trust.
 - Windows Codex CLI 0.177.4 was exercised with a local test provider for session start, a blocked shell write and session end. Patch coverage uses simulated events. See [Codex hook configuration](https://developers.openai.com/codex/hooks/). Claude Code was previously tried on Windows. Gemini relies on written rules and the Git hook.
 - Untracked files, uncommitted work on other branches and duplicate task assignments need human review. A shared task tracker can help.
 - The SharePoint and OneDrive guidance is untested. It relies on Microsoft's versioning and check-out features.

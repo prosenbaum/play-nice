@@ -22,7 +22,7 @@ git push -u origin <task-branch>      # after approval
 - Use the owner-approved setup for local configuration. Never copy secrets automatically.
 - In a fresh clone with no existing hooks or hook manager, activate the tracked hook once with `git config core.hooksPath .githooks`.
 - If your tool makes a worktree for each thread or session (the Claude desktop app and T3 Code can), use that and skip the commands above.
-- Even in a dedicated clone, use a linked task worktree. The primary checkout is read-only by default.
+- A dedicated clone with no linked worktrees can start a feature branch with `git switch -c <task-branch>` from a clean default branch. Follow stricter project rules where they apply.
 - After merge and permission for cleanup run `git worktree remove ../<repo>-<task>` and delete the branch. Remove only folders you created.
 
 ## Never touch what isn't yours
@@ -53,7 +53,7 @@ The next agent starts from the repo, not from your conversation. Before your ses
 
 ## What enforces this
 
-- **Git** rejects commits on the default branch or in the primary checkout when the hook is active. A missing Node executable or guard script produces a warning and lets existing checks run. Run `node .claude/hooks/agent-guard.mjs doctor` offline to check the install. Review hook trust separately.
+- **Git** rejects commits on the default branch or in a primary checkout with linked worktrees when the hook is active. A missing Node executable or guard script produces a warning and lets existing checks run. Run `node .claude/hooks/agent-guard.mjs doctor` offline to check the install. Review hook trust separately.
 - **Claude Code and Codex** check direct edits, patch targets, common shell writes and Git commands. A busy claim blocks other writers. Scripts, complex shell expressions and tools outside those clients may go unchecked. Stop checks tracked changes in the current worktree. Keep one worktree per session.
 - **Codex** releases claims on SessionEnd or after 24 hours without a guarded action. **Claude Code** also checks the session process. A resumed task with a new session ID counts as a different session. If a client crashes or a hook times out, confirm the session has ended before running `node .claude/hooks/agent-guard.mjs release`. Concurrent hooks wait up to two seconds. The next call recovers abandoned locks. For persistent errors, run doctor and inspect permissions before touching Git metadata.
 - **Other clients** follow the written rules and Git hook. Separate worktrees remain essential.
@@ -61,11 +61,11 @@ The next agent starts from the repo, not from your conversation. Before your ses
 
 ## Optional local exceptions
 
-All three options default to off. With owner approval, set only the needed keys in that clone with `git config --local <key> true`. Set a key to false to restore protection. Local config applies to the clone and all linked worktrees. Owner approval is a written rule. The guard cannot enforce who changes local Git config. An agent must never enable an exception on its own.
+Standalone feature branches are enabled by default. Ignored-file edits and fast-forward updates remain off. With owner approval, use `git config --local <key> true` or `false` to change a setting. Local config applies to the clone and all linked worktrees. Owner approval is a written rule. The guard cannot enforce who changes local Git config. An agent must never enable an exception on its own.
 
 | Key | Effect |
 |---|---|
-| `playnice.allowStandalone` | Permit a named feature branch in a standalone clone. Adding a linked worktree protects the primary checkout again. |
+| `playnice.allowStandalone` | On by default. A dedicated clone can use a named feature branch. Adding any linked worktree protects the primary checkout again. Set this to false for a live folder or a shared checkout. |
 | `playnice.allowIgnored` | Permit direct file edits, patch paths and simple shell redirects that Git confirms are ignored. Tracked files remain protected. This does not grant permission to read or expose secrets. |
 | `playnice.allowFastForward` | Permit `git pull --ff-only` with no arguments or with `origin <default>` in a clean primary checkout on the default branch. Get any required network approval first. |
 

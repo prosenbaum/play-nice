@@ -395,22 +395,28 @@ function report(r, sid) {
   return { text: lines.join('\n'), foreign, claim };
 }
 
-function policy(r, key) {
-  return git(['config', '--local', '--bool', 'playnice.' + key], r.top) === 'true';
+function policy(r, key, fallback = 'false') {
+  return git(['config', '--local', '--bool', '--default', fallback, 'playnice.' + key], r.top) === 'true';
+}
+
+function standalone(r) {
+  if (!r.primary || !policy(r, 'allowStandalone', 'true')) return false;
+  const trees = git(['worktree', 'list', '--porcelain'], r.top);
+  return trees?.match(/^worktree /gm)?.length === 1;
 }
 
 function protectedFolder(r) {
-  if (r.branch === r.def) return true;
-  if (!r.primary) return false;
-  if (!r.branch || !policy(r, 'allowStandalone')) return true;
-  const trees = git(['worktree', 'list', '--porcelain'], r.top);
-  return trees?.match(/^worktree /gm)?.length !== 1;
+  return r.branch === r.def || (r.primary && (!r.branch || !standalone(r)));
 }
 
 function claimTarget(dir, sid, command = '', file = null) {
   const r = repo(dir);
   if (!r) return;
-  if (protectedFolder(r)) {
+  // A clean, dedicated clone can start its own branch. Claim the folder
+  // before the switch so two sessions cannot both start work here.
+  const create = /^git[ \t]+(?:switch[ \t]+-c|checkout[ \t]+-b)[ \t]+([a-zA-Z0-9_][a-zA-Z0-9_./-]*)$/.exec(command.trim());
+  const starting = create && create[1] !== r.def && r.branch === r.def && standalone(r) && !changes(r).length;
+  if (!starting && protectedFolder(r)) {
     if (file && policy(r, 'allowIgnored') && git(['check-ignore', '-q', '--', file], r.top) !== null) return;
     const update = command.trim().split(/\s+/).join(' ');
     if (r.primary && r.branch === r.def &&

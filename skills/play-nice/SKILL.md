@@ -158,8 +158,8 @@ Install, or in Upkeep mode update:
    - Claude desktop app: start sessions with their own worktree.
    - T3 Code: Settings, new threads, set the default to a new worktree (the setting is `defaultThreadEnvMode`). T3 keeps its worktrees under `~/.t3/worktrees`, so say so if that drive is short of space.
    - A tool with no worktree option: create a linked worktree with Git and point the tool there.
-   - Cloud sessions and dedicated clones also need linked worktrees. The guard protects every primary checkout by default.
-   - Review the optional local exceptions in working-together.md with the owner. Keep them off unless explicitly approved. Standalone feature branches, ignored file edits and clean fast-forward updates each have a separate setting.
+   - A dedicated cloud or local clone without linked worktrees can use a named feature branch by default. Protect live folders with `git config --local playnice.allowStandalone false` after owner approval. Stricter project instructions still apply.
+   - Review the optional local exceptions in working-together.md with the owner. Keep ignored edits and fast-forward updates off unless explicitly approved. Standalone feature branches, ignored file edits and clean fast-forward updates each have a separate setting.
 9. Commit the install, then test in the PR branch before shipping (before the commit, `status` lists your own new files as changes that aren't yours):
    - `node .claude/hooks/agent-guard.mjs status` prints the folder, branch and worktrees.
    - In a disposable linked worktree with no active session, simulate two agents. The second must be refused (exit 2). Never release the current session to run this test.
@@ -167,9 +167,9 @@ Install, or in Upkeep mode update:
      `echo '{"session_id":"b","cwd":".","tool_name":"Edit","tool_input":{"file_path":"README.md"}}' | node .claude/hooks/agent-guard.mjs pre-tool`
      then `node .claude/hooks/agent-guard.mjs release`.
    - `node .claude/hooks/agent-guard.mjs doctor` checks the local install. `node .claude/hooks/agent-guard.mjs conflicts` exits 1 for conflicts or incomplete comparisons. Investigate warnings.
-   - In a disposable clone with the hooks enabled, verify the primary checkout refuses commits on both the default branch and a throwaway feature branch. Verify a linked task worktree can commit. Follow local approval rules for cleanup.
+   - In a disposable clone with the hooks enabled, verify the default branch refuses commits, then create a feature branch and verify it can commit. Add a linked task worktree. Confirm the primary checkout now refuses feature commits and the linked task branch accepts them. Follow local approval rules for cleanup.
 
-Describe the checks and limits from docs/working-together.md. The guard protects the main checkout independently of branch, serializes claims, checks every direct patch target and recognizes common shell writes. Unknown shell constructs, scripts and untrusted hooks can escape coverage. Never rely on it as a sandbox.
+Describe the checks and limits from docs/working-together.md. The guard protects the default branch and primary checkouts with linked worktrees, serializes claims, checks every direct patch target and recognizes common shell writes. Unknown shell constructs, scripts and untrusted hooks can escape coverage. Never rely on it as a sandbox.
 
 State in the PR which clients were tested, which hooks are active, what the owner needs to trust, and any gaps. Codex claims end on SessionEnd, confirmed release or 24 hours of inactivity. Claude also checks process liveness. Only committed work is compared. Cached origin tips can be used with a warning for same-repo PRs, scoped to this branch's changed files. Checks can be incomplete. Other agents depend on Git hooks and separate worktrees. Two agents picking the same task still need a shared task tracker.
 
