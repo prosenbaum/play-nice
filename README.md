@@ -31,7 +31,7 @@ A branch without its own folder is not enough. Two agents in one folder share th
 - Session start reports the checkout, existing edits, commit identity and open PRs. A short exclusive lock allows only one session to take a worktree claim. Contending writers must retry or use another worktree.
 - Direct edits, every patch path including move destinations, common shell writes and recognized Git changes are checked against the main checkout, default branch and other sessions' claims. The guard rejects malformed hook input and unreadable claims. It blocks common force pushes and broad commands that discard pre-existing work.
 - Stop checks tracked changes in the current worktree. Once per new commit observed at Stop, Git tries merging other linked branches and fetched PR tips. Only conflicts in files this branch changed are reported. A missing PR list, unfetched tip, time limit or comparison failure produces an incomplete result.
-- A Claude claim can be reclaimed when its process dies. Codex claims expire after 24 hours without a guarded action or at SessionEnd. Concurrent hooks wait up to two seconds and recover abandoned locks. If a crash leaves a claim, confirm the previous session is finished before running `node .claude/hooks/agent-guard.mjs release`. See the [recovery instructions](docs/working-together.md) for stale locks.
+- A Claude claim can be reclaimed when its process dies. Codex claims expire after 24 hours without a guarded action or at SessionEnd. Concurrent hooks wait up to two seconds and recover abandoned locks. A resumed task with a new session ID counts as a different session. If a crash leaves a claim, confirm the previous session is finished before running `node .claude/hooks/agent-guard.mjs release`. See the [recovery instructions](docs/working-together.md) for stale locks.
 
 ## Check an installation
 
@@ -49,17 +49,17 @@ node .claude/hooks/agent-guard.mjs conflicts
 
 ## Optional local exceptions
 
-All three options default to off. With owner approval, set only the needed keys in that clone with `git config --local <key> true`. Set a key to false to restore protection. Local config applies to the clone and all linked worktrees. Written owner rules still apply.
+All three options default to off. With owner approval, set only the needed keys in that clone with `git config --local <key> true`. Set a key to false to restore protection. Local config applies to the clone and all linked worktrees. Owner approval is a written rule. The guard cannot enforce who changes local Git config. An agent must never enable an exception on its own.
 
 | Key | Effect |
 |---|---|
 | `playnice.allowStandalone` | Permit a named feature branch in a standalone clone. Adding a linked worktree protects the primary checkout again. |
-| `playnice.allowIgnored` | Permit direct file edits and patch paths that Git confirms are ignored. Tracked files remain protected. This does not grant permission to read or expose secrets. |
-| `playnice.allowFastForward` | Permit only plain `git pull --ff-only` in a clean primary checkout on the default branch. Get any required network approval first. |
+| `playnice.allowIgnored` | Permit direct file edits, patch paths and simple shell redirects that Git confirms are ignored. Tracked files remain protected. This does not grant permission to read or expose secrets. |
+| `playnice.allowFastForward` | Permit `git pull --ff-only` with no arguments or with `origin <default>` in a clean primary checkout on the default branch. Get any required network approval first. |
 
 ## Limits
 
-- These checks help prevent mistakes. Scripts, aliases, complex shell syntax and tools that do not invoke hooks can still write files. Give every task its own linked worktree. Keep one session per worktree. If Node or the script is missing, pre-commit warns and continues other checks. Git hooks require local activation and client hooks require trust.
+- These checks help prevent mistakes. The guard checks common shell operations, including redirects around heredocs. It does not interpret Python, JavaScript or other program bodies. Scripts, aliases, complex shell syntax and tools that do not invoke hooks can still write files. Give every task its own linked worktree. Keep one session per worktree. If Node or the script is missing, pre-commit warns and continues other checks. Git hooks require local activation and client hooks require trust.
 - Windows Codex CLI 0.177.4 was exercised with a local test provider for session start, a blocked shell write and session end. Patch coverage uses simulated events. See [Codex hook configuration](https://developers.openai.com/codex/hooks/). Claude Code was previously tried on Windows. Gemini relies on written rules and the Git hook.
 - Untracked files, uncommitted work on other branches and duplicate task assignments need human review. A shared task tracker can help.
 - The SharePoint and OneDrive guidance is untested. It relies on Microsoft's versioning and check-out features.

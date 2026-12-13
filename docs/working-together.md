@@ -55,19 +55,19 @@ The next agent starts from the repo, not from your conversation. Before your ses
 
 - **Git** rejects commits on the default branch or in the primary checkout when the hook is active. A missing Node executable or guard script produces a warning and lets existing checks run. Run `node .claude/hooks/agent-guard.mjs doctor` offline to check the install. Review hook trust separately.
 - **Claude Code and Codex** check direct edits, patch targets, common shell writes and Git commands. A busy claim blocks other writers. Scripts, complex shell expressions and tools outside those clients may go unchecked. Stop checks tracked changes in the current worktree. Keep one worktree per session.
-- **Codex** releases claims on SessionEnd or after 24 hours without a guarded action. **Claude Code** also checks the session process. If a client crashes or a hook times out, confirm the session has ended before running `node .claude/hooks/agent-guard.mjs release`. Concurrent hooks wait up to two seconds. The next call recovers abandoned locks. For persistent errors, run doctor and inspect permissions before touching Git metadata.
+- **Codex** releases claims on SessionEnd or after 24 hours without a guarded action. **Claude Code** also checks the session process. A resumed task with a new session ID counts as a different session. If a client crashes or a hook times out, confirm the session has ended before running `node .claude/hooks/agent-guard.mjs release`. Concurrent hooks wait up to two seconds. The next call recovers abandoned locks. For persistent errors, run doctor and inspect permissions before touching Git metadata.
 - **Other clients** follow the written rules and Git hook. Separate worktrees remain essential.
 - **Network** status, conflicts, SessionStart and Stop may query GitHub through gh. Use `AGENT_GUARD_OFFLINE=1` when offline or permission is missing. A partial comparison is reported as incomplete. Fetch the missing PR tips and retry when authorized.
 
 ## Optional local exceptions
 
-All three options default to off. With owner approval, set only the needed keys in that clone with `git config --local <key> true`. Set a key to false to restore protection. Local config applies to the clone and all linked worktrees. Written owner rules still apply.
+All three options default to off. With owner approval, set only the needed keys in that clone with `git config --local <key> true`. Set a key to false to restore protection. Local config applies to the clone and all linked worktrees. Owner approval is a written rule. The guard cannot enforce who changes local Git config. An agent must never enable an exception on its own.
 
 | Key | Effect |
 |---|---|
 | `playnice.allowStandalone` | Permit a named feature branch in a standalone clone. Adding a linked worktree protects the primary checkout again. |
-| `playnice.allowIgnored` | Permit direct file edits and patch paths that Git confirms are ignored. Tracked files remain protected. This does not grant permission to read or expose secrets. |
-| `playnice.allowFastForward` | Permit only plain `git pull --ff-only` in a clean primary checkout on the default branch. Get any required network approval first. |
+| `playnice.allowIgnored` | Permit direct file edits, patch paths and simple shell redirects that Git confirms are ignored. Tracked files remain protected. This does not grant permission to read or expose secrets. |
+| `playnice.allowFastForward` | Permit `git pull --ff-only` with no arguments or with `origin <default>` in a clean primary checkout on the default branch. Get any required network approval first. |
 
 ## This repo
 

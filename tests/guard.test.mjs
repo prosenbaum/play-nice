@@ -84,6 +84,10 @@ test('main exceptions are separate and only allow clean updates and ignored targ
   git(main, 'config', 'playnice.allowFastForward', 'true');
   git(main, 'config', 'playnice.allowIgnored', 'true');
   assert.equal(pull('git pull --ff-only'), 0);
+  assert.equal(pull('git pull --ff-only origin main'), 0);
+  assert.equal(pull('git pull --ff-only origin other'), 2);
+  assert.equal(pull('echo x > data/out.txt'), 0);
+  assert.equal(pull('echo x > data/out.txt && echo x > a.txt'), 2);
   assert.equal(pull('git pull --ff-only && git add a.txt'), 2);
   assert.equal(pull('git pull'), 2);
   for (const name of ['.env', 'data/x.json']) assert.equal(guard(main, 'pre-tool', edit('M', main, name)).code, 0);
@@ -286,6 +290,17 @@ test('owner hooks and release recover abandoned locks', () => {
   }
 });
 
+test('a live PID started after an abandoned lock cannot strand it', () => {
+  const lock = claimFile('wa') + '.lock';
+  fs.mkdirSync(lock);
+  const marker = path.join(lock, process.pid + '-Abc123');
+  fs.writeFileSync(marker, '');
+  fs.utimesSync(marker, new Date(0), new Date(0));
+  const result = guard(wa, 'release');
+  assert.equal(result.code, 0, result.out);
+  assert.equal(fs.existsSync(lock), false);
+});
+
 test('quoted arrows and external redirection are reads in main', () => {
   for (const command of ['git log --format="%h -> %s" -3', 'node -e "console.log([1].map(x => x))"',
     'grep -c "a>b" a.txt', 'git status > "$TMP/s.txt"', 'ls x 2>/dev/null']) {
@@ -339,13 +354,24 @@ test('shell target checks allow reads and protect occupied worktrees', () => {
   for (const command of ['echo test >> ../wa/a.txt', 'Copy-Item b.txt ../wa/b.txt', 'Set-Content -Path "../wa/b.txt" -Value x']) {
     assert.equal(guard(wb, 'pre-tool', bash('B', wb, command), { agent: 'codex' }).code, 2, command);
   }
-  for (const command of ['git -c core.x=1 reset --hard', 'git --no-pager checkout .',
+  for (const command of ['git -c core.x=1 reset --hard', 'git --no-pager checkout .', 'git --work-tree=. reset --hard', 'find . -name a.txt -delete',
     'bash -c "echo x > a.txt"', 'tee a.txt', 'echo x >> a.txt']) {
     assert.equal(guard(wa, 'pre-tool', bash('B', wa, command)).code, 2, command);
   }
-  for (const command of ['W=../wa; cd "$W" && echo x > a.txt', '(cd ../wa && rm a.txt)']) {
+  for (const command of ['git -C ../wa -c core.x=1 reset --hard', 'git --work-tree=../wa reset --hard', 'W=../wa; cd "$W" && echo x > a.txt', '(cd ../wa && rm a.txt)']) {
     assert.equal(guard(wb, 'pre-tool', bash('B', wb, command)).code, 2, command);
   }
   guard(wa, 'release');
   guard(wb, 'release');
+});
+
+test('script heredocs keep body comparisons separate from shell redirects', () => {
+  const check = (command, code) => assert.equal(guard(main, 'pre-tool', bash('H', main, command)).code, code, command);
+  check("python - <<'EOF'\nimport sys\nif len(sys.argv) > 5: print(1)\nEOF", 0);
+  check("node - <<'EOF'\nconst f = (x) => x > 2;\nEOF", 0);
+  check('node - <<-"DATA"\r\n\tx => x > 2\r\n\tDATA', 0);
+  check('cat <<X > a.txt\ntext\nX', 2);
+  check('cat <<X\nx > y\nX\necho hi > a.txt', 2);
+  check('bash <<EOF\necho hi > a.txt\nEOF', 2);
+  check('echo "<<X"\necho hi > a.txt\nX', 2);
 });

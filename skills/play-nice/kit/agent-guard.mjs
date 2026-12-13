@@ -107,6 +107,24 @@ function changes(r) {
   return out.split('\n').filter(Boolean).map((l) => ({ code: l.slice(0, 2), file: l.slice(3) }));
 }
 
+// A recycled PID is not the original owner. Only pay the process lookup
+// cost for old markers. If the OS cannot confirm reuse, leave the lock alone.
+function abandoned(marker, pid) {
+  if (!pidAlive(pid)) return true;
+  const created = fs.statSync(marker).mtimeMs;
+  if (Date.now() - created < 1000) return false;
+  try {
+    const started = process.platform === 'win32'
+      ? Number(pidStart(pid)) / 10000 - 11644473600000
+      : Date.parse(execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
+          encoding: 'utf8', timeout: 1000, stdio: ['ignore', 'pipe', 'ignore'],
+        }).trim());
+    return started > created + 1000;
+  } catch {
+    return false;
+  }
+}
+
 // Publish an already populated directory. A contender can only remove the
 // unique marker it observed, never a successor's. Nonempty dirs resist rmdir.
 function locked(r, action) {
@@ -127,7 +145,7 @@ function locked(r, action) {
         try {
           const entries = fs.readdirSync(lock);
           const owner = /^(\d+)-[a-zA-Z0-9]{6}$/.exec(entries[0]);
-          if (entries.length === 1 && owner && !pidAlive(Number(owner[1]))) {
+          if (entries.length === 1 && owner && abandoned(path.join(lock, entries[0]), Number(owner[1]))) {
             fs.unlinkSync(path.join(lock, entries[0]));
           }
           // Also recover empty locks left by older versions.
@@ -394,7 +412,9 @@ function claimTarget(dir, sid, command = '', file = null) {
   if (!r) return;
   if (protectedFolder(r)) {
     if (file && policy(r, 'allowIgnored') && git(['check-ignore', '-q', '--', file], r.top) !== null) return;
-    if (r.primary && r.branch === r.def && /^git\s+pull\s+--ff-only$/.test(command.trim()) &&
+    const update = command.trim().split(/\s+/).join(' ');
+    if (r.primary && r.branch === r.def &&
+        (update === 'git pull --ff-only' || update === 'git pull --ff-only origin ' + r.def) &&
         policy(r, 'allowFastForward') && !changes(r).length) return;
     block('Blocked: the main checkout and default branch are read-only.\n' + worktreeHelp(r));
   }
@@ -414,7 +434,48 @@ function claimTarget(dir, sid, command = '', file = null) {
 // Recognize common direct writes. This is not a shell interpreter or a sandbox.
 const WRITE_CMD = /^\s*(?:rm|mv|cp|touch|mkdir|tee|truncate|del|move|copy|ren|set-content|add-content|clear-content|remove-item|move-item|copy-item|rename-item|new-item|out-file|sc|ac|ni|ri|sed\s+-i)\s+(.+)/i;
 const unquote = word => word.replace(/^["']|["']$/g, '');
-const GLOBAL_OPTIONS = /\bgit\s+(?:(?:--no-pager|--paginate|-p|--literal-pathspecs|-c\s+(?:"[^"]+"|'[^']+'|\S+))\s+)+/g;
+const GLOBAL_OPTIONS = /\bgit\s+(?:(?:(?:-C\s+|--work-tree(?:=|\s+))(?:"[^"]+"|'[^']+'|\S+)|--no-pager|--paginate|-p|--literal-pathspecs|-c\s+(?:"[^"]+"|'[^']+'|\S+))\s+)+/g;
+
+// A script's input is data to the outer shell. Keep its command line (which
+// can redirect output), subsequent commands and shell interpreter bodies.
+function shellLines(command) {
+  if (!command.includes('<<')) return command;
+  const lines = command.split(/\r?\n/);
+  const result = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    result.push(line);
+    if (/(?:^|[\s/|;&])(?:ba|da|z|k)?sh\b/.test(line)) continue;
+    const tokens = /"(?:\\.|[^"\\])*"|'[^']*'|(?<!<)<<(-?)[ \t]*(['"]?)([\w.-]+)\2(?=\s|$|[;|&<>])/g;
+    for (const [, strip, , delimiter] of line.matchAll(tokens)) {
+      if (!delimiter) continue;
+      let end = i + 1;
+      while (end < lines.length && (strip ? lines[end].replace(/^\t+/, '') : lines[end]) !== delimiter) end++;
+      if (end === lines.length) break;
+      i = end;
+    }
+  }
+  return result.join('\n');
+}
+
+// Normalize interleaved Git global options while preserving the target
+// directory. Repeated -C arguments resolve relative to the preceding one.
+function gitCommand(part, base, expand) {
+  const words = part.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) || [];
+  if (words[0] !== 'git') return { part, base };
+  let workTree;
+  let i = 1;
+  while (i < words.length) {
+    const opt = words[i];
+    if (opt === '-C' && words[i + 1]) base = path.resolve(base, expand(words[++i]));
+    else if (opt === '-c' && words[i + 1]) i++;
+    else if (opt === '--work-tree' && words[i + 1]) workTree = expand(words[++i]);
+    else if (opt.startsWith('--work-tree=')) workTree = expand(opt.slice(12));
+    else if (!['--no-pager', '--paginate', '-p', '--literal-pathspecs'].includes(opt)) break;
+    i++;
+  }
+  return { part: 'git ' + words.slice(i).join(' '), base: workTree ? path.resolve(base, workTree) : base };
+}
 
 function shellTargets(base, command, vars = new Map()) {
   if (typeof command !== 'string' || !command.trim()) block('Missing command');
@@ -422,9 +483,9 @@ function shellTargets(base, command, vars = new Map()) {
     vars.get(key) ?? process.env[key] ?? raw);
   const targets = new Set();
   // Keep separators and arrows in quoted arguments out of operator detection.
-  const parts = command.match(/(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\n;&|"'])+/g) || [];
+  const parts = shellLines(command).match(/(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\n;&|"'])+/g) || [];
   for (const raw of parts) {
-    const part = raw.trim().replace(/^\(\s*|\s*\)$/g, '').replace(GLOBAL_OPTIONS, 'git ');
+    const { part, base: gitBase } = gitCommand(raw.trim().replace(/^\(\s*|\s*\)$/g, ''), base, expand);
     const assign = /^\$?(\w+)\s*=\s*(.+)$/.exec(part);
     if (assign) vars.set(assign[1], expand(assign[2]));
     const nested = /^(?:bash|sh|zsh|pwsh|powershell)\s+-(?:c|command)\s+(['"])(.*)\1$/i.exec(part);
@@ -436,11 +497,14 @@ function shellTargets(base, command, vars = new Map()) {
     const cd = /^(?:cd|chdir|set-location|pushd)\s+(?:-LiteralPath\s+|-Path\s+)?(.+)$/i.exec(part);
     if (cd) base = path.resolve(base, expand(cd[1]));
     const gitCmd = GIT_CHANGING.exec(part);
-    if (gitCmd) targets.add(gitCmd[1] ? path.resolve(base, expand(gitCmd[1])) : base);
+    if (gitCmd) targets.add(gitCmd[1] ? path.resolve(gitBase, expand(gitCmd[1])) : gitBase);
+    if (/^find\s+.*\s-delete\b/.test(part)) targets.add(path.resolve(base, expand(part.split(/\s+/)[1])));
     const writes = WRITE_CMD.exec(part);
     const paths = [];
     for (const m of part.matchAll(/"(?:\\.|[^"\\])*"|'[^']*'|>>?\s*("[^"]+"|'[^']+'|[^\s>&]+)/g)) {
-      if (m[1]) paths.push(m[1]);
+      if (!m[1]) continue;
+      const file = expand(m[1]);
+      if (!/^(?:nul|\$null|\/dev\/null)$/i.test(file)) targets.add({ file: norm(path.resolve(base, file)) });
     }
     if (writes) {
       const args = writes[1].match(/"[^"]+"|'[^']+'|\S+/g) || [];
@@ -465,7 +529,10 @@ function preTool(input, sid) {
   if (!tool) block('Missing tool name');
   if (SHELL_TOOLS.has(tool)) {
     const command = ti.command || ti.cmd;
-    for (const dir of shellTargets(base, command)) claimTarget(dir, sid, command);
+    for (const target of shellTargets(base, command)) {
+      if (typeof target === 'string') claimTarget(target, sid, command);
+      else claimTarget(path.dirname(target.file), sid, command, target.file);
+    }
     return;
   }
   if (!EDIT_TOOLS.has(tool) && !PATCH_TOOLS.has(tool)) return;
