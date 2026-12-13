@@ -1,0 +1,11 @@
+{
+  "name": "play-nice",
+  "owner": { "name": "prosenbaum" },
+  "plugins": [
+    {
+      "name": "play-nice",
+      "source": "./",
+      "description": "Sets up a git repo so several AI agents of any type or provider can work in it at the same time without colliding, and so any agent can pick up where the last one left off."
+    }
+  ]
+}
