@@ -10,6 +10,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+// A hook or parent Git operation must never redirect fixture commands into a live repo.
+for (const key of Object.keys(process.env)) {
+  if (key.startsWith('GIT_')) delete process.env[key];
+}
+
 const KIT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'skills', 'play-nice', 'kit');
 const GUARD = path.join('.claude', 'hooks', 'agent-guard.mjs');
 

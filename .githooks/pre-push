@@ -22,7 +22,12 @@ verify_tree() {
 
 verify_tree
 echo "local-checks: testing $head" >&2
-bash .githooks/checks.sh </dev/null >&2 ||
+# Git exports repository paths to hooks. Tests may create unrelated Git repositories.
+git_vars=$(git rev-parse --local-env-vars)
+(
+  while read -r key; do unset "$key"; done <<< "$git_vars"
+  bash .githooks/checks.sh
+) </dev/null >&2 ||
   fail "Checks failed or dependencies are missing. Nothing pushed. GitHub will not retry."
 verify_tree
 if [[ -n ${LOCAL_CHECKS_RUN:-} ]]; then

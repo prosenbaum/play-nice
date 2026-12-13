@@ -28,7 +28,7 @@ test('local CI blocks dirty, failed and unrelated pushes and accepts a clean tes
     fs.chmodSync(path.join(cwd, '.githooks', file), 0o755);
   }
   const commit = code => {
-    write('.githooks/checks.sh', 'exit ' + code + '\n');
+    write('.githooks/checks.sh', 'test -z "$GIT_DIR$GIT_WORK_TREE$GIT_INDEX_FILE" || exit 42\nexit ' + code + '\n');
     git('add', '.gitignore', '.githooks');
     git('commit', '-qm', 'fixture');
   };
