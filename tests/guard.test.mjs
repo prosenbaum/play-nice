@@ -23,7 +23,7 @@ function git(cwd, ...args) {
 function guard(cwd, mode, input, { pid, agent } = {}) {
   const args = [GUARD, mode];
   if (agent) args.push('--agent', agent);
-  const env = { ...process.env };
+  const env = { ...process.env, AGENT_GUARD_OFFLINE: '1' };
   if (pid) env.AGENT_GUARD_PID = String(pid);
   const r = spawnSync('node', args, { cwd, input: input ? JSON.stringify(input) : '', encoding: 'utf8', env });
   return { code: r.status, out: r.stdout + r.stderr };
@@ -69,10 +69,10 @@ after(() => {
   procB.kill();
 });
 
-test('default branch: edits and commits are blocked, ignored files and new branches are not', () => {
+test('default branch: edits and commits are blocked, branch switches are blocked too', () => {
   assert.equal(guard(main, 'pre-tool', edit('M', main, 'a.txt'), { pid: procA.pid }).code, 2);
   assert.equal(guard(main, 'pre-tool', bash('M', main, 'git commit -m x'), { pid: procA.pid }).code, 2);
-  assert.equal(guard(main, 'pre-tool', bash('M', main, 'git checkout -b feat'), { pid: procA.pid }).code, 0);
+  assert.equal(guard(main, 'pre-tool', bash('M', main, 'git checkout -b feat'), { pid: procA.pid }).code, 2);
   guard(main, 'release');
 });
 
@@ -88,7 +88,7 @@ test('session start reports identity and takes the folder', () => {
   assert.match(r.out, /Commits made here will be recorded as tester <t@example.com>/);
   const claim = JSON.parse(fs.readFileSync(claimFile('wa'), 'utf8'));
   assert.equal(claim.session_id, 'A');
-  assert.equal(claim.heartbeat, false);
+  assert.equal(claim.agent, 'claude');
 });
 
 test('a second session is blocked in an occupied folder, however long the first has waited', () => {
@@ -134,7 +134,7 @@ test('changes to different files are not reported as conflicts', () => {
   fs.writeFileSync(path.join(wb, 'c.txt'), 'other\n');
   git(wb, 'add', 'c.txt');
   git(wb, 'commit', '-q', '-m', 'B different file');
-  assert.match(guard(wa, 'conflicts').out, /No conflicts/);
+  assert.match(guard(wa, 'conflicts').out, /INCOMPLETE: PR list unavailable/);
 });
 
 test('a crashed session frees its folder at once', async () => {
@@ -164,23 +164,76 @@ test('a reused process number is not mistaken for the session that made the clai
   guard(wa, 'release');
 });
 
-test('Codex: patches are checked, and its claim holds the folder by heartbeat', () => {
+test('Codex: patches are checked, and its claim holds the folder until released', () => {
   const patch = '*** Begin Patch\n*** Update File: a.txt\n@@\n-line1\n+x\n*** End Patch';
   const codex = (cwd, command, tool = 'apply_patch') => ({ session_id: 'X', cwd, tool_name: tool, tool_input: { command } });
   assert.equal(guard(main, 'pre-tool', codex(main, patch), { agent: 'codex' }).code, 2, 'patch on the default branch');
   assert.equal(guard(main, 'pre-tool', codex(main, 'git commit -m x', 'Bash'), { agent: 'codex' }).code, 2);
   assert.equal(guard(wa, 'pre-tool', codex(wa, patch), { agent: 'codex' }).code, 0);
-  assert.equal(JSON.parse(fs.readFileSync(claimFile('wa'), 'utf8')).heartbeat, true);
+  assert.equal(JSON.parse(fs.readFileSync(claimFile('wa'), 'utf8')).agent, 'codex');
   assert.equal(guard(wa, 'pre-tool', edit('F', wa, 'a.txt'), { pid: procB.pid }).code, 2, 'a Claude session is kept out');
   guard(wa, 'session-end', sess('X', wa), { agent: 'codex' });
   assert.equal(guard(wa, 'pre-tool', edit('F', wa, 'a.txt'), { pid: procB.pid }).code, 0);
   guard(wa, 'release');
 });
 
-test('edits in a different repo are never blocked, and bad input fails open', () => {
+test('edits in a different repo are never blocked, and bad input fails closed', () => {
   const other = path.join(root, 'other');
   git(root, 'init', '-q', '-b', 'main', 'other');
   assert.equal(guard(main, 'pre-tool', edit('G', other, 'z.txt'), { pid: procB.pid }).code, 0);
   const r = spawnSync('node', [GUARD, 'pre-tool'], { cwd: main, input: 'not json', encoding: 'utf8' });
-  assert.equal(r.status, 0);
+  assert.equal(r.status, 2);
+});
+
+test('simultaneous claims grant exactly one writer', async () => {
+  const attempt = id => new Promise((resolve, reject) => {
+    const p = spawn(process.execPath, [GUARD, 'pre-tool', '--agent', 'codex'], { cwd: wa });
+    p.on('error', reject);
+    p.on('exit', resolve);
+    p.stdin.end(JSON.stringify(edit(id, wa, 'a.txt')));
+  });
+  const results = await Promise.all(['A1','B1','C1','D1'].map(attempt));
+  assert.deepEqual(results.sort(), [0, 2, 2, 2]);
+  const claim = JSON.parse(fs.readFileSync(claimFile('wa')));
+  claim.last_seen = 0;
+  fs.writeFileSync(claimFile('wa'), JSON.stringify(claim));
+  assert.equal(guard(wa, 'pre-tool', edit('late', wa, 'b.txt')).code, 2);
+  guard(wa, 'release');
+});
+
+test('all patch paths and moves are checked', () => {
+  for (const op of ['Update File', 'Delete File', 'Add File', 'Move to']) {
+    const command = '*** Begin Patch\n*** Update File: a.txt\n*** ' + op + ': ../repo/b.txt\n*** End Patch';
+    const input = { ...sess('P', wa), tool_name: 'apply_patch', tool_input: { command } };
+    assert.equal(guard(wa, 'pre-tool', input, { agent: 'codex' }).code, 2, op);
+  }
+  guard(wa, 'release');
+});
+
+test('main checkout stays read-only on a task branch, including shell writes', () => {
+  git(main, 'switch', '-q', '-c', 'other');
+  assert.equal(guard(main, 'pre-commit').code, 1);
+  assert.equal(guard(main, 'pre-tool', edit('E', main, 'a.txt')).code, 2);
+  for (const cmd of ['echo hi > ../repo/a.txt','Set-Content ../repo/b.txt hello','cd ../repo && git add a.txt','rm ../repo/b.txt']) {
+    assert.equal(guard(wa, 'pre-tool', bash('S', wa, cmd)).code, 2, cmd);
+  }
+  git(main, 'switch', '-q', 'main');
+});
+
+test('malformed claim cannot be silently overwritten', () => {
+  fs.writeFileSync(claimFile('wa'), '{');
+  assert.match(guard(wa, 'pre-tool', edit('E', wa, 'a.txt')).out, /Unreadable claim/);
+  guard(wa, 'release');
+});
+
+test('doctor checks the effective Git hook and both clients offline', () => {
+  assert.equal(guard(wa, 'doctor').code, 1);
+  for (const dir of ['docs', '.codex']) fs.mkdirSync(path.join(wa, dir));
+  for (const f of ['AGENTS.md', 'docs/README.md', 'docs/working-together.md']) fs.writeFileSync(path.join(wa,f), 'test');
+  fs.copyFileSync(path.join(KIT,'settings-hooks.json'), path.join(wa,'.claude/settings.json'));
+  fs.copyFileSync(path.join(KIT,'codex-hooks.json'), path.join(wa,'.codex/hooks.json'));
+  const result = guard(wa, 'doctor');
+  assert.equal(result.code, 0, result.out);
+  git(wa, 'config', 'core.hooksPath', '.other');
+  assert.equal(guard(wa, 'doctor').code, 1);
 });

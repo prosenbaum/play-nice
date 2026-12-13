@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// agent-guard v2. Keeps agents that share this repo out of each other's way.
+// agent-guard v3. Keeps agents that share this repo out of each other's way.
 // Rules and reasons: docs/working-together.md. Installed by the play-nice skill.
 //
 // Called by Claude Code hooks (.claude/settings.json), Codex hooks (.codex/hooks.json, with
@@ -9,11 +9,8 @@
 //   node .claude/hooks/agent-guard.mjs release   clear this folder's claim (only when the owner
 //                                                confirms the other session is finished)
 //
-// A session "claims" a folder by writing agent-guard-claim.json inside that worktree's git
-// directory (never tracked, one per worktree). A claim is live for as long as the session's
-// process is running, however long it waits, and ends when the session ends or its process
-// is gone. There is no timer. The guard fails open: if it can't work something out,
-// it allows the action.
+// Each worktree owns one claim. Mutations are serialized by an exclusive lock.
+// Codex releases on SessionEnd. Claude can also recover a dead process.
 
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -22,9 +19,9 @@ import { fileURLToPath } from 'node:url';
 
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 const PATCH_TOOLS = new Set(['apply_patch']); // Codex file edits: the patch text names the files
-const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
+const SHELL_TOOLS = new Set(['Bash', 'PowerShell', 'exec_command']);
 const GIT_CHANGING =
-  /\bgit\s+(?:-C\s+("[^"]+"|'[^']+'|\S+)\s+)?(commit|add|stash|checkout|switch|reset|clean|merge|rebase|pull|restore|rm|mv|cherry-pick|revert|am|apply)\b/;
+  /\bgit\s+(?:-C\s+("[^"]+"|'[^']+'|\S+)\s+)?(commit|add|stash|checkout|switch|reset|clean|merge|rebase|pull|restore|rm|mv|cherry-pick|revert|am|apply|bisect|sparse-checkout)\b/;
 
 // Commands that throw away uncommitted work across the whole folder.
 const DISCARDS_ALL =
@@ -36,13 +33,7 @@ const FORCE_PUSH = /\bgit\s+(?:-C\s+\S+\s+)?push\b[^|;&]*\s(--force\b|--force-wi
 // AGENT_GUARD_PID overrides it for tests.
 const OWNER_PID = Number(process.env.AGENT_GUARD_PID) || process.ppid;
 
-// Other agents run hooks through a shell, so the parent process is gone at once and can't
-// show that the session is alive. Their claims count as live for HEARTBEAT_MINUTES after the
-// session's last guarded action instead.
 const AGENT = process.argv.includes('--agent') ? process.argv[process.argv.indexOf('--agent') + 1] : 'claude';
-const HEARTBEAT = AGENT !== 'claude';
-const HEARTBEAT_MINUTES = 60; // rule of thumb
-
 const mode = process.argv[2] || 'status';
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 
@@ -82,40 +73,69 @@ function commonDir(dir) {
 function repo(dir) {
   const d = dir && existingDir(dir);
   if (!d) return null;
-  const top = git(['rev-parse', '--show-toplevel'], d);
-  const gitDir = git(['rev-parse', '--absolute-git-dir'], d);
-  if (!top || !gitDir) return null;
+  const [top, gitDir, commonPath] = (git(['rev-parse', '--show-toplevel', '--absolute-git-dir', '--git-common-dir'], d) || '').split(/\r?\n/);
+  if (!top || !gitDir) {
+    // Outside any checkout is fine. A broken checkout or missing Git is not.
+    for (let p = d; ; p = path.dirname(p)) {
+      if (fs.existsSync(path.join(p, '.git'))) throw Error('Cannot inspect checkout at ' + p);
+      if (p === path.dirname(p)) return null;
+    }
+  }
   // Guard only this repo (any of its worktrees), never another repo a session happens to edit.
-  if (commonDir(d) !== commonDir(scriptDir)) return null;
+  const common = commonPath && norm(path.resolve(d, commonPath));
+  const home = commonDir(scriptDir);
+  if (!common || !home) throw Error('Cannot resolve Git common directory');
+  if (common !== home) return null;
   let def = git(['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'], d);
   def = def ? def.replace(/^origin\//, '') : null;
   if (!def) def = ['refs/remotes/origin/main', 'refs/heads/main'].some((ref) => git(['rev-parse', '--verify', '--quiet', ref], d)) ? 'main' : 'master';
+  const branch = git(['branch', '--show-current'], d);
+  if (branch === null) throw Error('Cannot determine branch');
   return {
+    primary: norm(gitDir) === common,
     top,
     def,
-    branch: git(['branch', '--show-current'], d) || '',
+    branch,
     claimFile: path.join(gitDir, 'agent-guard-claim.json'),
   };
 }
 
 function changes(r) {
   const out = git(['status', '--porcelain'], r.top);
+  if (out === null) throw Error('Cannot inspect pending changes');
   if (!out) return [];
   return out.split('\n').filter(Boolean).map((l) => ({ code: l.slice(0, 2), file: l.slice(3) }));
 }
 
+function locked(r, action) {
+  const lock = r.claimFile + '.lock';
+  try {
+    fs.mkdirSync(lock);
+  } catch {
+    throw Error('Claim busy or inaccessible. Retry, then run doctor: ' + lock);
+  }
+  try {
+    return action();
+  } finally {
+    fs.rmdirSync(lock);
+  }
+}
+
 function readClaim(r) {
   try {
-    return JSON.parse(fs.readFileSync(r.claimFile, 'utf8'));
-  } catch {
-    return null;
+    const claim = JSON.parse(fs.readFileSync(r.claimFile, 'utf8'));
+    if (!claim?.session_id || !Array.isArray(claim.baseline)) throw Error('Invalid claim');
+    return claim;
+  } catch (e) {
+    if (e.code === 'ENOENT') return null;
+    throw Error('Unreadable claim. Confirm ownership before release: ' + r.claimFile);
   }
 }
 
 function writeClaim(r, claim) {
-  try {
-    fs.writeFileSync(r.claimFile, JSON.stringify(claim, null, 1));
-  } catch {}
+  const tmp = r.claimFile + '.' + process.pid + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(claim, null, 1));
+  fs.renameSync(tmp, r.claimFile);
 }
 
 // On macOS and Linux a process that has exited can linger in the process list until its
@@ -158,7 +178,7 @@ function pidStart(pid) {
 
 function liveForeign(claim, sid) {
   if (!claim || claim.session_id === sid) return false;
-  if (claim.heartbeat) return Date.now() - claim.last_seen < HEARTBEAT_MINUTES * 60000;
+  if (claim.agent === 'codex' || claim.heartbeat) return true; // Includes v2 claims.
   if (!pidAlive(claim.pid)) return false;
   if (!claim.pid_started) return true;
   const now = pidStart(claim.pid);
@@ -167,8 +187,9 @@ function liveForeign(claim, sid) {
 
 // Open pull requests are the list of work already taken. Needs the GitHub CLI, signed in.
 function fetchPrs(r) {
+  if (process.env.AGENT_GUARD_OFFLINE === '1') return null;
   try {
-    const out = execFileSync('gh', ['pr', 'list', '--state', 'open', '--limit', '30', '--json', 'number,title,headRefName,isDraft,files'], {
+    const out = execFileSync('gh', ['pr', 'list', '--state', 'open', '--limit', '101', '--json', 'number,title,headRefName,isDraft,files,isCrossRepository,headRefOid'], {
       cwd: r.top, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 8000,
     });
     const prs = JSON.parse(out);
@@ -195,46 +216,55 @@ function prLines(prs) {
 // out in this repo's other worktrees and the fetched branches of open pull requests.
 // Only committed work is compared.
 function conflicts(r, prs) {
-  if (!r.branch || r.branch === r.def) return [];
+  const warnings = [];
+  if (!prs) warnings.push('PR list unavailable');
+  if (prs?.length >= 101) warnings.push('PR list limited to 101 entries');
+  if (!r.branch || r.branch === r.def) return { found: [], warnings: ['No task branch to compare'] };
   const others = new Map();
-  const trees = git(['worktree', 'list', '--porcelain'], r.top) || '';
-  for (const m of trees.matchAll(/^branch refs\/heads\/(.+)$/gm)) {
+  const trees = git(['worktree', 'list', '--porcelain'], r.top);
+  if (!trees) warnings.push('Worktree list unavailable');
+  for (const m of (trees || '').matchAll(/^branch refs\/heads\/(.+)$/gm)) {
     if (m[1] !== r.branch && m[1] !== r.def) others.set('refs/heads/' + m[1], `branch ${m[1]} (another folder on this computer)`);
   }
   for (const pr of prs || []) {
-    if (pr.headRefName === r.branch || pr.headRefName === r.def) continue;
+    if (pr.headRefOid === git(['rev-parse', 'HEAD'], r.top)) continue;
+    if (pr.isCrossRepository) { warnings.push('Fork PR #' + pr.number + ' requires manual comparison'); continue; }
     const ref = 'refs/remotes/origin/' + pr.headRefName;
-    if (others.has('refs/heads/' + pr.headRefName)) others.set('refs/heads/' + pr.headRefName, `pull request #${pr.number} [${pr.headRefName}]`);
-    else if (git(['rev-parse', '--verify', '--quiet', ref], r.top)) others.set(ref, `pull request #${pr.number} [${pr.headRefName}]`);
+    if (git(['rev-parse', '--verify', '--quiet', 'refs/heads/' + pr.headRefName], r.top) === pr.headRefOid) others.set('refs/heads/' + pr.headRefName, `pull request #${pr.number} [${pr.headRefName}]`);
+    else if (git(['rev-parse', '--verify', '--quiet', ref], r.top) === pr.headRefOid) others.set(ref, `pull request #${pr.number} [${pr.headRefName}]`);
+    else warnings.push('Fetch PR #' + pr.number + ' before comparing');
   }
   const found = [];
-  for (const [ref, label] of [...others].slice(0, 20)) {
+  const deadline = Date.now() + 12000;
+  for (const [ref, label] of others) {
+    if (Date.now() > deadline) { warnings.push('Comparison time limit reached'); break; }
     try {
       execFileSync('git', ['merge-tree', '--write-tree', '--name-only', 'HEAD', ref], { cwd: r.top, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 10000 });
     } catch (e) {
-      if (e.status !== 1 || !e.stdout) continue; // 1 means conflicts. Anything else: can't tell, say nothing.
+      if (e.status !== 1 || !e.stdout) { warnings.push('Could not compare ' + label); continue; }
       const files = e.stdout.split('\n\n')[0].split('\n').slice(1).filter(Boolean);
       if (files.length) found.push({ label, files });
     }
   }
-  return found;
+  return { found, warnings };
 }
 
-function conflictLines(found) {
-  if (!found.length) return [];
+function conflictLines({ found, warnings }) {
+  const notes = warnings.map(w => 'INCOMPLETE: ' + w);
+  if (!found.length) return notes;
   const lines = ['CONFLICT: your committed work cannot be merged cleanly with work in progress elsewhere:'];
   for (const c of found) lines.push(`  ${c.label}: ${c.files.slice(0, 8).join(', ')}${c.files.length > 8 ? `, +${c.files.length - 8} more` : ''}`);
   lines.push('Tell the owner now. Do not edit the other branch. Whichever merges second resolves the conflict on its own branch by merging the default branch into it.');
-  return lines;
+  return lines.concat(notes);
 }
 
 // Take or refresh this session's claim. A new claim records which files were already
 // changed, so the session is never asked to commit work that isn't its own.
 function touch(r, sid, claim) {
-  if (!sid) return;
+  if (!sid) throw Error('Missing session ID');
   if (claim && claim.session_id === sid) {
     claim.last_seen = Date.now();
-    if (!HEARTBEAT && claim.pid !== OWNER_PID) {
+    if (AGENT !== 'codex' && claim.pid !== OWNER_PID) {
       claim.pid = OWNER_PID;
       claim.pid_started = pidStart(OWNER_PID);
     }
@@ -242,7 +272,7 @@ function touch(r, sid, claim) {
     writeClaim(r, claim);
   } else {
     writeClaim(r, {
-      session_id: sid, agent: AGENT, heartbeat: HEARTBEAT, pid: HEARTBEAT ? null : OWNER_PID, pid_started: HEARTBEAT ? null : pidStart(OWNER_PID),
+      session_id: sid, agent: AGENT, pid: AGENT === 'codex' ? null : OWNER_PID, pid_started: AGENT === 'codex' ? null : pidStart(OWNER_PID),
       started: Date.now(), last_seen: Date.now(), branch: r.branch, baseline: changes(r).map((c) => c.file),
     });
   }
@@ -278,8 +308,8 @@ function report(r, sid) {
     if (notMine.length > 15) lines.push(`  ... and ${notMine.length - 15} more`);
     if (!foreign) lines.push(worktreeHelp(r));
   }
-  if (r.branch === r.def) {
-    lines.push(`This folder is on the default branch, which must stay clean. Edits to tracked files and commits are blocked here.`);
+  if (protectedFolder(r)) {
+    lines.push(`Read-only: main checkout or default branch.`);
     if (!foreign && !notMine.length) lines.push(worktreeHelp(r));
   } else if (!foreign && claim && claim.session_id !== sid) {
     lines.push(`Branch ${r.branch} was last used here by another session, which has ended. Carry on with it only if your task is that branch's task. For a different task, make a new worktree.`);
@@ -296,35 +326,145 @@ function report(r, sid) {
   return { text: lines.join('\n'), foreign, claim };
 }
 
-function readInput() {
-  try {
-    return JSON.parse(fs.readFileSync(0, 'utf8') || '{}');
-  } catch {
-    return {};
+function protectedFolder(r) {
+  return r.primary || r.branch === r.def;
+}
+
+function claimTarget(dir, sid, command = '') {
+  const r = repo(dir);
+  if (!r) return;
+  if (protectedFolder(r)) {
+    block('Blocked: the main checkout and default branch are read-only.\n' + worktreeHelp(r));
   }
+  locked(r, () => {
+    const claim = readClaim(r);
+    if (liveForeign(claim, sid)) block('Blocked: another session owns ' + r.top + '.\n' + worktreeHelp(r));
+    if (DISCARDS_ALL.test(command)) {
+      const mine = claim?.session_id === sid;
+      if (changes(r).some(c => !mine || claim.baseline.includes(c.file))) {
+        block('Blocked: this command risks discarding changes that are not yours.');
+      }
+    }
+    touch(r, sid, claim);
+  });
+}
+
+// Recognize common direct writes. This is not a shell interpreter or a sandbox.
+const WRITE_CMD = /(?:^|\s)(?:rm|mv|cp|touch|mkdir|tee|truncate|del|move|copy|ren|set-content|add-content|clear-content|remove-item|move-item|copy-item|rename-item|new-item|out-file|sc|ac|ni|ri|sed\s+-i)\s+(.+)/i;
+const REDIRECT = /(?:^|[^>&])>>?\s*("[^"]+"|'[^']+'|[^\s>&]+)/g;
+const unquote = word => word.replace(/^["']|["']$/g, '');
+
+function shellTargets(base, command) {
+  if (!command) block('Missing command');
+  if (FORCE_PUSH.test(command) || /\bgit\s+push\b[^|;&]*\s\+\S/.test(command)) block('Blocked: no force-push.');
+  const targets = new Set();
+  for (const part of command.split(/[;&|\n]+/)) {
+    const cd = /^\s*(?:cd|chdir|set-location|pushd)\s+(?:-LiteralPath\s+|-Path\s+)?(.+?)\s*$/i.exec(part);
+    if (cd) base = path.resolve(base, unquote(cd[1]));
+    const gitCmd = GIT_CHANGING.exec(part);
+    if (gitCmd) targets.add(gitCmd[1] ? path.resolve(base, unquote(gitCmd[1])) : base);
+    const writes = WRITE_CMD.exec(part);
+    const paths = [...part.matchAll(REDIRECT)].map(m => m[1]);
+    if (writes) {
+      const args = writes[1].match(/"[^"]+"|'[^']+'|\S+/g) || [];
+      paths.push(...args.filter(a => !a.startsWith('-')));
+    }
+    for (const arg of paths) {
+      const file = unquote(arg);
+      if (/^(?:nul|\$null|\/dev\/null)$/i.test(file)) continue;
+      const target = path.resolve(base, file);
+      targets.add(fs.existsSync(target) && fs.statSync(target).isDirectory() ? target : path.dirname(target));
+    }
+  }
+  return targets;
+}
+
+function preTool(input, sid) {
+  const tool = input.tool_name;
+  const ti = input.tool_input || {};
+  const base = input.cwd || process.cwd();
+  if (!tool) block('Missing tool name');
+  if (SHELL_TOOLS.has(tool)) {
+    const command = ti.command || ti.cmd;
+    for (const dir of shellTargets(base, command)) claimTarget(dir, sid, command);
+    return;
+  }
+  if (!EDIT_TOOLS.has(tool) && !PATCH_TOOLS.has(tool)) return;
+  const files = [];
+  if (ti.file_path || ti.notebook_path) files.push(ti.file_path || ti.notebook_path);
+  for (const m of (ti.command || ti.patch || '').matchAll(/^\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+)$/gm)) {
+    files.push(m[1].trim());
+  }
+  if (!files.length) block('Missing edit target');
+  const dirs = new Set(files.map(file => path.dirname(path.resolve(base, file))));
+  for (const dir of dirs) claimTarget(dir, sid);
+}
+
+function doctor(r) {
+  const check = (ok, msg) => {
+    console.log((ok ? 'OK ' : 'FAIL ') + msg);
+    if (!ok) process.exitCode = 1;
+  };
+  const version = git(['--version'], r.top);
+  const [, major, minor] = version.match(/(\d+)\.(\d+)/) || [];
+  check(+major > 2 || (+major === 2 && +minor >= 38), version + ' (merge-tree requires Git 2.38+)');
+  check(+process.versions.node.split('.')[0] >= 18, 'Node ' + process.version + ' (18+)');
+  console.log('Checkout: ' + r.top + ' (' + (protectedFolder(r) ? 'read-only' : 'task') + ')');
+  check(!!git(['rev-parse', '--verify', 'HEAD'], r.top), 'Git repository with a commit');
+  for (const file of ['AGENTS.md', 'docs/README.md', 'docs/working-together.md', '.claude/hooks/agent-guard.mjs']) {
+    check(fs.existsSync(path.join(r.top, file)), file);
+  }
+  for (const file of ['.claude/settings.json', '.codex/hooks.json']) {
+    let hooks;
+    try { hooks = JSON.parse(fs.readFileSync(path.join(r.top, file), 'utf8')).hooks; } catch {}
+    for (const [event, action] of Object.entries({SessionStart:'session-start', PreToolUse:'pre-tool', Stop:'stop', SessionEnd:'session-end'})) {
+      check(hooks?.[event]?.some(g => g.hooks?.some(h => {
+        const cmd = [h.command, ...(h.args || [])].join(' ');
+        return cmd.includes('agent-guard.mjs') && cmd.includes(action);
+      })), file + ' ' + event);
+    }
+  }
+  const hook = git(['rev-parse', '--git-path', 'hooks/pre-commit'], r.top);
+  let enabled = false;
+  if (hook) {
+    try {
+      const p = path.resolve(r.top, hook);
+      fs.accessSync(p, fs.constants.X_OK);
+      enabled = /agent-guard\.mjs.*pre-commit/.test(fs.readFileSync(p, 'utf8'));
+    } catch {}
+  }
+  check(enabled, 'Active Git pre-commit calls agent-guard');
+  check(!fs.existsSync(r.claimFile + '.lock'), 'No pending claim lock at ' + r.claimFile + '.lock');
+  console.log('Claim: ' + (readClaim(r)?.agent || 'none'));
+  try {
+    execFileSync('gh', ['--version'], { stdio: 'ignore' });
+    console.log('OK GitHub CLI installed');
+  } catch { console.log('WARN GitHub CLI missing. PR checks unavailable.'); }
+  console.log('Offline checks only. Verify hook trust in each client and GitHub sign-in separately.');
 }
 
 function block(msg) {
-  process.stderr.write(`[agent-guard] ${msg}\nRules: docs/working-together.md\n`);
-  process.exit(2);
+  throw Error(msg);
 }
 
 function main() {
-  if (mode === 'status' || mode === 'release' || mode === 'pre-commit' || mode === 'conflicts') {
+  if (mode === 'doctor' || mode === 'status' || mode === 'release' || mode === 'pre-commit' || mode === 'conflicts') {
     const r = repo(process.cwd());
-    if (!r) return;
+    if (!r) block('Run inside the installed repository');
+    if (mode === 'doctor') doctor(r);
     if (mode === 'status') console.log(report(r, null).text);
     if (mode === 'conflicts') {
       const found = conflicts(r, fetchPrs(r));
-      console.log(found.length ? conflictLines(found).join('\n') : '[agent-guard] No conflicts with other branches in progress (committed work only).');
+      console.log(conflictLines(found).join('\n') || '[agent-guard] No conflicts in checked commits.');
+      if (found.found.length || found.warnings.length) process.exitCode = 1;
     }
     if (mode === 'release') {
-      fs.rmSync(r.claimFile, { force: true });
+      locked(r, () => fs.rmSync(r.claimFile, { force: true }));
       console.log('[agent-guard] Claim cleared for ' + r.top);
     }
-    if (mode === 'pre-commit' && r.branch === r.def && process.env.AGENT_GUARD_ALLOW_DEFAULT !== '1') {
+    if (mode === 'pre-commit' && protectedFolder(r) && process.env.AGENT_GUARD_ALLOW_DEFAULT !== '1') {
       process.stderr.write(
-        `[agent-guard] Commit refused: ${r.def} is the default branch. Commit on a task branch in your own worktree.\n` +
+        `[agent-guard] Commit refused: main checkout and default branch are read-only. Commit on a task branch in your own worktree.\n` +
           worktreeHelp(r) +
           '\nThe owner can allow one commit with AGENT_GUARD_ALLOW_DEFAULT=1. Rules: docs/working-together.md\n',
       );
@@ -333,88 +473,54 @@ function main() {
     return;
   }
 
-  const input = readInput();
-  const sid = input.session_id || null;
-
+  const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+  const sid = input.session_id;
+  if (!sid) block('Missing session ID');
+  // SessionEnd has a short deadline. Resolve Git once and release every linked
+  // worktree this session touched, including edits made from another cwd.
+  if (mode === 'session-end') {
+    const common = commonDir(scriptDir);
+    if (!common) block('Cannot locate claims');
+    const root = path.join(common, 'worktrees');
+    if (!fs.existsSync(root)) return;
+    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const target = { claimFile: path.join(root, entry.name, 'agent-guard-claim.json') };
+      if (readClaim(target)?.session_id !== sid) continue;
+      locked(target, () => {
+        if (readClaim(target)?.session_id === sid) fs.rmSync(target.claimFile, { force: true });
+      });
+    }
+    return;
+  }
+  if (mode === 'pre-tool') return preTool(input, sid);
+  const r = repo(input.cwd || process.cwd());
+  if (!r) return;
   if (mode === 'session-start') {
-    const r = repo(input.cwd || process.cwd());
-    if (!r) return;
-    const rep = report(r, sid);
-    if (!rep.foreign) touch(r, sid, rep.claim);
-    console.log(rep.text);
+    if (!protectedFolder(r)) locked(r, () => {
+      const claim = readClaim(r);
+      if (!liveForeign(claim, sid)) touch(r, sid, claim);
+    });
+    console.log(report(r, sid).text);
     return;
   }
-
-  if (mode === 'pre-tool') {
-    const tool = input.tool_name || '';
-    const ti = input.tool_input || {};
-    let dir = null;
-    let gitVerb = null;
-    let editFile = null;
-    if (EDIT_TOOLS.has(tool) || PATCH_TOOLS.has(tool)) {
-      const fromPatch = /^\*\*\* (?:Add|Update|Delete) File: (.+)$/m.exec(ti.command || '');
-      const file = ti.file_path || ti.notebook_path || (fromPatch && fromPatch[1].trim());
-      if (!file) return;
-      editFile = path.resolve(input.cwd || process.cwd(), file);
-      dir = path.dirname(editFile);
-    } else if (SHELL_TOOLS.has(tool)) {
-      if (FORCE_PUSH.test(ti.command || '')) block('Blocked: no force-push. To catch up with the default branch, merge it into your branch.');
-      const m = GIT_CHANGING.exec(ti.command || '');
-      if (!m) return;
-      gitVerb = m[2];
-      const base = input.cwd || process.cwd();
-      dir = m[1] ? path.resolve(base, m[1].replace(/^["']|["']$/g, '')) : base;
-    } else return;
-
-    const r = repo(dir);
-    if (!r) return;
-    const claim = readClaim(r);
-    if (liveForeign(claim, sid)) {
-      block(
-        `Blocked: another session is working in ${r.top} (branch ${claim.branch || '?'}, still running). Leave this folder as it is.\n` +
-          worktreeHelp(r) +
-          `\nIf the owner confirms that session is finished, run: node .claude/hooks/agent-guard.mjs release`,
-      );
-    }
-    if (r.branch === r.def) {
-      if (gitVerb === 'commit') block(`Blocked: no commits on the default branch (${r.def}).\n` + worktreeHelp(r));
-      if (!gitVerb) {
-        const ignored = git(['check-ignore', '-q', editFile], r.top) !== null;
-        if (!ignored) block(`Blocked: ${r.top} is on the default branch (${r.def}), which must stay clean.\n` + worktreeHelp(r));
-      }
-    }
-    if (gitVerb && DISCARDS_ALL.test(ti.command || '')) {
-      const mine = claim && claim.session_id === sid;
-      const notMine = changes(r).filter((c) => !mine || (claim.baseline || []).includes(c.file));
-      if (notMine.length) {
-        block(
-          `Blocked: this command would discard or move uncommitted changes in ${r.top} that are not yours (${notMine.slice(0, 5).map((c) => c.file).join(', ')}${notMine.length > 5 ? ', ...' : ''}). ` +
-            `Undo only your own files by path (git restore <file>), and tell the owner about the others.`,
-        );
-      }
-    }
-    touch(r, sid, claim);
-    return;
-  }
-
   if (mode === 'stop') {
     if (input.stop_hook_active) return;
-    const r = repo(input.cwd || process.cwd());
-    if (!r) return;
     const claim = readClaim(r);
     if (!claim || claim.session_id !== sid) return;
-    touch(r, sid, claim);
     const mine = changes(r).filter((c) => !(claim.baseline || []).includes(c.file));
     const tracked = mine.filter((c) => c.code !== '??');
     if (!tracked.length) {
       // Work is committed. Once per new commit, check it still merges with everyone else's.
       const head = git(['rev-parse', 'HEAD'], r.top);
       if (head && claim.conflict_checked !== head) {
-        const fresh = readClaim(r) || claim;
-        fresh.conflict_checked = head;
-        writeClaim(r, fresh);
+        locked(r, () => {
+          const fresh = readClaim(r);
+          if (fresh?.session_id === sid) writeClaim(r, { ...fresh, conflict_checked: head });
+        });
         const found = conflicts(r, fetchPrs(r));
-        if (found.length) block(conflictLines(found).join('\n'));
+        if (found.found.length) block(conflictLines(found).join('\n'));
+        if (found.warnings.length) console.error(conflictLines(found).join('\n'));
       }
       return;
     }
@@ -426,17 +532,12 @@ function main() {
     );
   }
 
-  if (mode === 'session-end') {
-    const r = repo(input.cwd || process.cwd());
-    if (!r) return;
-    const claim = readClaim(r);
-    if (claim && claim.session_id === sid) fs.rmSync(r.claimFile, { force: true });
-  }
+  block('Unknown mode: ' + mode);
 }
 
 try {
   main();
 } catch (e) {
-  process.stderr.write(`[agent-guard] skipped (${e && e.message})\n`);
-  process.exit(0);
+  process.stderr.write('[agent-guard] ' + e.message + '\n');
+  process.exitCode = mode === 'pre-commit' ? 1 : 2;
 }
