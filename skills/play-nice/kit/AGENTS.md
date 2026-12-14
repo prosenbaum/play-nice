@@ -14,3 +14,5 @@ Project rules:
 - docs/ is the master record. A new owner decision becomes a decision record in the same pull request as the code.
 - docs/ is never served or imported by code.
 - Never commit secrets.
+
+- Run `bash .githooks/checks.sh` locally. After committing, use `bash .githooks/push` in Git Bash to push your own branch and publish `local-checks` for that exact commit. A plain push runs the active hook but does not publish a status. Never bypass the checks. A missing result is unverified. GitHub CI runs only on manual dispatch. Keep deployments and security checks independent.

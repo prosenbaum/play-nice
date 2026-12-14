@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Git has no post-push hook. Report the result only after the real branch push succeeds.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+branch=$(git symbolic-ref --short HEAD)
+[[ $branch != main && $branch != master ]] || { echo "Use a task branch." >&2; exit 1; }
+head=$(git rev-parse HEAD)
+url=$(git remote get-url --push origin)
+case "$url" in
+  https://github.com/*|git@github.com:*|ssh://git@github.com/*) ;;
+  *) echo "Expected a GitHub origin. Check the push URL." >&2; exit 1 ;;
+esac
+slug=${url#*github.com?}
+slug=${slug%.git}
+[[ $slug =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]] || exit 1
+command -v gh >/dev/null || { echo "Install GitHub CLI first." >&2; exit 1; }
+gh auth status --hostname github.com >/dev/null 2>&1 || { echo "Sign in to GitHub CLI first." >&2; exit 1; }
+
+export LOCAL_CHECKS_RUN="$$-$RANDOM-$RANDOM"
+receipt=$(git rev-parse --git-path local-checks.passed)
+hook=$(git rev-parse --git-path hooks/pre-push)
+if [[ -f $hook && ! $hook -ef .githooks/pre-push ]] && ! grep -Fq '/.githooks/pre-push' "$hook"; then
+  # Keep an existing hook manager active. Verify locally before invoking it.
+  printf 'HEAD %s refs/heads/%s %s\n' "$head" "$branch" "$head" | bash .githooks/pre-push
+elif [[ ! -x $hook ]]; then
+  echo "Enable the pre-push hook first. See AGENTS.md." >&2
+  exit 1
+fi
+git push -u origin "refs/heads/$branch:refs/heads/$branch"
+# An up-to-date push has no updates on stdin. Recheck before retrying a failed status post.
+if [[ ! -f $receipt || $(cat "$receipt") != "$LOCAL_CHECKS_RUN $head" ]]; then
+  [[ $(git rev-parse HEAD) == "$head" ]] || exit 1
+  printf 'HEAD %s refs/heads/%s %s\n' "$head" "$branch" "$head" | bash .githooks/pre-push
+fi
+[[ $(cat "$receipt") == "$LOCAL_CHECKS_RUN $head" ]] || exit 1
+gh api --hostname github.com "repos/$slug/statuses/$head" -f state=success -f context=local-checks \
+  -f description="Local checks passed for this commit" --silent ||
+  { echo "Branch pushed, status missing. Run bash .githooks/push again to retry." >&2; exit 1; }
+echo "Published local-checks for $head."

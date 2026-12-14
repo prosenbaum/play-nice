@@ -15,7 +15,7 @@ Several agents work in this repo at the same time: different tools (Claude, Gemi
 git fetch origin
 git worktree add --no-track ../play-nice-<task> -b <task-branch> origin/main
 cd ../play-nice-<task>
-git push -u origin <task-branch>      # after approval
+bash .githooks/push                  # after activation and any required approval
 ```
 
 - Install dependencies inside it. They aren't shared between folders.
@@ -67,7 +67,15 @@ Standalone feature branches are enabled by default. Ignored-file edits and fast-
 |---|---|
 | `playnice.allowStandalone` | On by default. A dedicated clone can use a named feature branch. Adding any linked worktree protects the primary checkout again. Set this to false for a live folder or a shared checkout. |
 | `playnice.allowIgnored` | Permit direct file edits, patch paths and simple shell redirects that Git confirms are ignored. Tracked files remain protected. This does not grant permission to read or expose secrets. |
-| `playnice.allowFastForward` | Permit `git pull --ff-only` with no arguments or with `origin <default>` in a clean primary checkout on the default branch. Get any required network approval first. |
+| `playnice.allowFastForward` | Permit `git pull --ff-only` with no arguments or with `origin main` in a clean primary checkout on the default branch. Get any required network approval first. |
+
+## Local verification
+
+Install dependencies in each worktree. In a fresh clone inspect `git config --get core.hooksPath` and `git rev-parse --git-path hooks/pre-push` first. If there are no other hooks, enable `git config core.hooksPath .githooks`. Preserve existing hooks and secret scanning when integrating a hook manager.
+
+Use Git Bash from the project root. Commit your work, then run `bash .githooks/push`. It runs the local suite before sending a new branch tip to origin. A failed check, changed checkout or missing dependency blocks the push. If posting the status fails after the push, fix GitHub CLI access and rerun the command. Check the latest `local-checks` status on the PR head before merging. This status records the developer?s own test run. A missing status requires local verification.
+
+For a second opinion, manually select the correct branch in GitHub Actions and choose Run workflow. That uses hosted compute and may be blocked by billing. A runner that never started says nothing about whether tests passed. Review any actual test failure. Never start a hosted run automatically.
 
 ## This repo
 
@@ -77,3 +85,5 @@ Session hooks here run offline. Check GitHub separately with permission. Keep th
 - Owners: prosenbaum
 - Checks to run before asking for a merge: `node --test`
 - Main project folder on the owner's computer: `the first checkout in git worktree list`
+
+Use Node.js 22. The manual matrix also covers Linux, macOS and Windows.
